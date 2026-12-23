@@ -1,0 +1,1201 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>film</title>
+<style>
+  html, body { margin: 0; background: #000; overflow: hidden; height: 100%; }
+  canvas { display: block; max-width: 100vw; max-height: 100vh; margin: auto; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ─────────────────────────────────────────────────────────────────────────────
+// AI Hub film engine v3 — «кинетический постер»: моушн-инфографика для Shorts/Reels (9:16) и 16:9.
+// Контракт (как в cinecode): каждый кадр — чистая функция времени.
+//   window.FILM            — сценарий (внедряется рендерером до загрузки страницы)
+//   window.READY           — Promise<{frames, fps, width, height}> после загрузки картинок и шрифтов
+//   window.renderFrame(i)  — рисует кадр i (t = i / fps), без состояния между кадрами
+//   window.captureFrame(i, type, quality) — renderFrame(i) и возвращает data URL
+// Открытый в браузере без рендерера — проигрывает фильм в реальном времени (превью).
+//
+// Фирменный стиль: узкий плакатный шрифт заглавными, карточки с толстой обводкой и жёсткой цветной тенью,
+// подписи-стикеры, маркерное подчёркивание ключевого слова, огромное контурное «слово-призрак» на фоне,
+// геометрические частицы, полоса прогресса сцен сверху, переход «цветная панель». Четыре темы (THEMES).
+// Слои кадра: фон (общий, непрерывный) → содержимое сцены (двигают переходы) → субтитры → полоса прогресса → зерно.
+// Псевдо-3D: у карточек, стикеров и крупного текста есть толщина — грани уходят к точке схода VP, которая медленно
+// плывёт (камера «обходит» сцену); пункты прилетают из глубины, слои фона движутся медленнее содержимого (параллакс).
+// Звук: макеты зовут cue() рядом со своими таймингами; window.soundCues() → список событий для hub/video/sfx.py.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const THEMES = {
+  ink:   { bg: '#0f1115', bg2: '#1b1f29', fg: '#f4f1ea', accent: '#c8ff3c', accent2: '#ff5a3c', accent3: '#5cc8ff', line: '#f4f1ea' },
+  volt:  { bg: '#1430e6', bg2: '#0b1c9c', fg: '#ffffff', accent: '#ffe14a', accent2: '#ff6fd8', accent3: '#7cf7ff', line: '#06103f' },
+  chalk: { bg: '#e7e9ee', bg2: '#ffffff', fg: '#121212', accent: '#ff3b1f', accent2: '#2453ff', accent3: '#00a86b', line: '#121212' },
+  ember: { bg: '#1b0f1f', bg2: '#2f1834', fg: '#fff0e3', accent: '#ff8a2a', accent2: '#ff3d7f', accent3: '#ffd23f', line: '#fff0e3' },
+};
+
+const DEMO = {
+  title: 'Как работает GPS', format: { w: 1080, h: 1920, fps: 30 }, style: { theme: 'ink' },
+  scenes: [
+    { layout: 'question', kicker: 'вопрос', heading: 'Откуда телефон знает, где вы?', duration: 3.2 },
+    { layout: 'stat', kicker: 'высота орбиты', value: 20000, suffix: 'км', heading: 'над вашей головой', highlight: 'головой', duration: 3.2, transition: 'panel' },
+    { layout: 'chips', kicker: 'что нужно знать', heading: 'Четыре числа', items: [{ label: 'Широта' }, { label: 'Долгота' }, { label: 'Высота' }, { label: 'Время' }], duration: 3.4, transition: 'slide' },
+    { layout: 'bars', kicker: 'точность', heading: 'Ошибка за сутки', suffix: ' км', items: [{ label: 'Без поправки', value: 10 }, { label: 'С поправкой', value: 0.01 }], duration: 3.4, transition: 'panel' },
+    { layout: 'title', heading: 'Свет измеряет вас', highlight: 'измеряет', duration: 3.2, transition: 'zoom' },
+  ],
+};
+const FILM = window.FILM || DEMO;
+const W = FILM.format.w, H = FILM.format.h, FPS = FILM.format.fps;
+const VERTICAL = H > W * 1.05;
+const U = Math.min(W, H);            // одна «единица» = короткая сторона кадра
+
+// ── Цвет и тема ─────────────────────────────────────────────────────────────
+function rgb(hex) {
+  const h = String(hex || '#000').replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+const hexA = (hex, a) => { const [r, g, b] = rgb(hex); return `rgba(${r},${g},${b},${a})`; };
+const mix = (h1, h2, k) => { const a = rgb(h1), b = rgb(h2); return '#' + a.map((v, i) => Math.round(v + (b[i] - v) * k).toString(16).padStart(2, '0')).join(''); };
+const lum = (hex) => { const [r, g, b] = rgb(hex).map((v) => v / 255); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+const onColor = (hex) => (lum(hex) > 0.55 ? '#111111' : '#ffffff');
+
+const S0 = FILM.style || {};
+const THEME = THEMES[S0.theme] || THEMES.ink;
+const STYLE = Object.assign({}, THEME, {
+  font: '"Bahnschrift", "Segoe UI", Arial, sans-serif',        // заголовки: узкое начертание (fontStretch)
+  fontText: '"Segoe UI Variable Text", "Segoe UI", Arial, sans-serif',
+  fontEmoji: '"Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif',
+  captions: true, rail: true, ghost: true, particles: true, upper: true, grain: 0.03,
+  depth: 1,                                                      // псевдо-3D: 0 — плоский плакат, 1 — норма, 1.5 — сильнее
+}, S0.overrides || {});
+const LIGHT = lum(STYLE.bg) > 0.5;
+STYLE.muted = STYLE.muted || mix(STYLE.fg, STYLE.bg, 0.4);
+const CARD = STYLE.bg2;
+const PALETTE = [STYLE.accent, STYLE.accent2, STYLE.accent3];
+const LW = Math.max(2, U * 0.0045);          // толщина обводки
+const SH = U * 0.014;                         // смещение жёсткой тени
+
+const canvas = document.getElementById('c');
+canvas.width = W; canvas.height = H;
+const ctx = canvas.getContext('2d');
+
+// Безопасная зона: в Shorts/Reels сверху и снизу интерфейс площадки, справа кнопки.
+const BOX = VERTICAL ? { x: W * 0.08, y: H * 0.11, w: W * 0.82, h: H * 0.56 } : { x: U * 0.11, y: H * 0.12, w: W - U * 0.22, h: H * 0.66 };
+const CX = BOX.x + BOX.w / 2, CY = BOX.y + BOX.h / 2;
+const AX = BOX.x;                              // текст — по левому краю, как на плакате
+const CAP_Y = VERTICAL ? H * 0.765 : H - U * 0.1;
+
+// ── Таймлайн ────────────────────────────────────────────────────────────────
+const TRANSITIONS = ['cut', 'panel', 'slide', 'zoom', 'fade'];
+let acc = 0;
+const SCENES = FILM.scenes.map((s, i) => {
+  const sc = Object.assign({ transition: i === 0 ? 'cut' : 'panel', camera: 'push-in', duration: 4 }, s, { index: i, start: acc });
+  if (sc.transition === 'wipe') sc.transition = 'panel';
+  if (!TRANSITIONS.includes(sc.transition)) sc.transition = 'panel';
+  const nn = (x) => String(x || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  if (sc.text && nn(sc.text) === nn(sc.heading)) delete sc.text;          // подзаголовок не повторяет заголовок
+  if (sc.suffix && /^[\p{L}]/u.test(sc.suffix)) sc.suffix = ' ' + sc.suffix;   // «20 000 км», но «5,5×», «71%»
+  sc.end = acc + sc.duration; acc = sc.end; return sc;
+});
+const DURATION = acc;
+const FRAMES = Math.max(1, Math.round(DURATION * FPS));
+const TRANS = 0.5;                   // длительность перехода, с
+
+// ── Математика и случайность (детерминированная) ────────────────────────────
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const EASE = {
+  linear: (k) => k,
+  out: (k) => 1 - Math.pow(1 - k, 3),
+  in: (k) => k * k * k,
+  inOut: (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2),
+  back: (k, s = 1.6) => { const c = s + 1; return 1 + c * Math.pow(k - 1, 3) + s * Math.pow(k - 1, 2); },
+};
+const at = (t, start, dur) => clamp((t - start) / Math.max(1e-6, dur));
+function rng(seed) {               // mulberry32
+  let a = (seed >>> 0) || 1;
+  return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const SEED = FILM.seed ?? 7;
+const norm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]+/gu, '');
+function parseNum(v) {
+  if (typeof v === 'number') return v;
+  const m = String(v ?? '').replace(/\s/g, '').replace(',', '.').match(/-?\d+(\.\d+)?/);
+  return m ? Number(m[0]) : NaN;
+}
+function fmtNum(v, dec) { return v.toLocaleString('ru-RU', { minimumFractionDigits: dec, maximumFractionDigits: dec }); }
+const decimals = (v) => { const s = String(v ?? ''); const i = s.search(/[.,]/); return i < 0 ? 0 : Math.min(2, s.length - i - 1); };
+const UP = (s) => (STYLE.upper ? String(s || '').toUpperCase() : String(s || ''));
+
+// ── Ресурсы ─────────────────────────────────────────────────────────────────
+const IMAGES = {};
+function loadImage(src) {
+  return new Promise((res) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = () => { console.warn('image failed', src); res(null); };
+    img.src = src;
+  });
+}
+
+// ── Примитивы ───────────────────────────────────────────────────────────────
+function rr(g, x, y, w, h, r) { g.beginPath(); g.roundRect(x, y, Math.max(0, w), Math.max(0, h), Math.max(0, Math.min(r, h / 2, w / 2))); }
+
+// ── Псевдо-3D ───────────────────────────────────────────────────────────────
+// Одна точка схода VP ниже и правее кадра: задняя грань предмета — его копия, стянутая к VP, видимые боковые грани
+// соединяют их (вертикальные — темнее). Так жёсткая тень плаката становится толщиной, и она честно меняется
+// с положением предмета в кадре. VP плывёт во времени (setCamera) — грани поворачиваются, как при облёте камерой.
+const DEPTH = Math.max(0, Number(STYLE.depth) || 0);
+const VP0 = { x: W + U * 0.4, y: H + U * 0.1 };
+const DREF = U;                                          // на этом расстоянии от VP толщина = заданной
+const VP = { x: VP0.x, y: VP0.y };
+const DEPTH_ORIGIN = { x: CX, y: CY - BOX.h * 0.04 };    // откуда прилетают предметы из глубины
+const EXTR = mix(STYLE.accent2, STYLE.bg, 0.3);          // цвет толщины крупного текста
+function setCamera(tf) {
+  VP.x = VP0.x + Math.sin(tf * 0.23 + 0.6) * U * 0.34;
+  VP.y = VP0.y + Math.cos(tf * 0.19) * U * 0.12;
+}
+// Медленное «дыхание» камеры: содержимое сдвигается целиком, дальние слои — меньше (параллакс).
+function sway(tf) { return { x: Math.sin(tf * 0.41) * U * 0.016 + Math.sin(tf * 0.13 + 1.3) * U * 0.01, y: Math.cos(tf * 0.31) * U * 0.012 + Math.sin(tf * 0.9) * U * 0.004 }; }
+function localPt(g, p) { const m = g.getTransform(); return m.isIdentity ? { x: p.x, y: p.y } : m.inverse().transformPoint(p); }
+function gscale(g) { const m = g.getTransform(); return Math.sqrt(Math.abs(m.a * m.d - m.b * m.c)) || 1; }
+// Толщина прямоугольника (x, y, w, h, радиус r): видимые боковые грани цвета col, рёбра — edge (или без рёбер).
+function box3d(g, x, y, w, h, r, th, col, edge = STYLE.line) {
+  if (!(th > 0) || DEPTH <= 0 || w <= 0 || h <= 0) return;
+  const vp = localPt(g, VP), k = Math.min(0.4, th * DEPTH * gscale(g) / DREF);
+  const ci = Math.min(r, w / 2, h / 2) * 0.29;            // точка дуги скругления под 45°
+  const P = [[x + ci, y + ci], [x + w - ci, y + ci], [x + w - ci, y + h - ci], [x + ci, y + h - ci]];
+  const B = P.map(([px, py]) => [px + (vp.x - px) * k, py + (vp.y - py) * k]);
+  const dark = mix(col, '#000000', 0.32);
+  g.save(); g.lineJoin = 'round'; g.lineWidth = LW * 0.75; g.strokeStyle = edge || col;
+  const face = (a, b, c) => {
+    g.beginPath(); g.moveTo(P[a][0], P[a][1]); g.lineTo(P[b][0], P[b][1]); g.lineTo(B[b][0], B[b][1]); g.lineTo(B[a][0], B[a][1]); g.closePath();
+    g.fillStyle = c; g.fill(); if (edge) g.stroke();
+  };
+  if (vp.y > y + h - ci) face(3, 2, col); else if (vp.y < y + ci) face(0, 1, col);
+  if (vp.x > x + w - ci) face(1, 2, dark); else if (vp.x < x + ci) face(0, 3, dark);
+  g.restore();
+}
+// Объёмный текст: слои от задней грани к передней (дальше — темнее). Переднюю грань рисует вызывающий.
+function text3d(g, str, x, y, th, col = EXTR) {
+  if (!(th > 0) || DEPTH <= 0 || !str) return;
+  const vp = localPt(g, VP), sc = gscale(g), k = Math.min(0.4, th * DEPTH * sc / DREF);
+  const dx = (vp.x - x) * k, dy = (vp.y - y) * k;
+  const n = Math.round(clamp(Math.hypot(dx, dy) * sc / 1.6, 2, 18));
+  const fill = g.fillStyle;
+  for (let j = n; j >= 1; j--) { g.fillStyle = mix(col, '#000000', 0.4 * j / n); g.fillText(str, x + dx * j / n, y + dy * j / n); }
+  g.fillStyle = fill;
+}
+// Полёт из глубины: e 0..1 — предмет с центром (cx, cy) летит из точки DEPTH_ORIGIN к своему месту,
+// масштаб по перспективе 1/(1+z), в конце чуть «проскакивает» к зрителю и садится. Без 3D — просто «чпок».
+function fromDepth(g, e, cx, cy, z0 = 2) {
+  e = clamp(e);
+  if (DEPTH <= 0) { const s = EASE.back(e); g.translate(cx, cy); g.scale(s, s); g.translate(-cx, -cy); return; }
+  const z = Math.max(-0.3, z0 * DEPTH * (1 - EASE.back(e, 1.1))); if (Math.abs(z) < 1e-4) return;
+  // летит почти прямо на зрителя: из точки позади своего места, чуть смещённой к центру кадра (не через соседей)
+  const c = localPt(g, DEPTH_ORIGIN), o = { x: lerp(cx, c.x, 0.3), y: lerp(cy, c.y, 0.3) }, s = 1 / (1 + z);
+  g.translate(o.x + (cx - o.x) * s, o.y + (cy - o.y) * s); g.scale(s, s); g.translate(-cx, -cy);
+  g.globalAlpha *= clamp(e * 3.5);
+}
+// Поворот «дверцей» вокруг вертикальной оси x = ax: сжатие по ширине + сдвиг дальнего края (аффинная перспектива).
+function swing(g, e, ax, ay, dir = 1) {
+  const a = (1 - EASE.out(clamp(e))) * 1.3; if (a < 1e-4) return;
+  g.translate(ax, ay); g.transform(Math.cos(a), dir * Math.sin(a) * 0.2, 0, 1, 0, 0); g.translate(-ax, -ay);
+}
+
+// ── Звуковые события ────────────────────────────────────────────────────────
+// Звук привязан к тем же таймингам, что и анимация: макеты зовут cue(вид, t в сцене, {pitch, gain, dur, pan}) рядом
+// со своими at(...). window.soundCues() один раз рисует каждую сцену в её последний момент и собирает события.
+// Виды: whoosh swish soft pop tick count ding thud type (синтез — hub/video/sfx.py).
+let CUES = null, CUE_SC = null;
+const NOTE = (i) => Math.pow(2, [0, 2, 4, 7, 9, 12, 14, 16][i % 8] / 12);   // пункты по пентатонике вверх
+function cue(kind, t, o) {
+  if (!CUES || !CUE_SC || !isFinite(t)) return;
+  const tt = CUE_SC.start + t; if (tt < 0 || tt > DURATION) return;
+  CUES.push(Object.assign({ kind, t: Math.round(tt * 1000) / 1000, scene: CUE_SC.index }, o || {}));
+}
+
+// Карточка: заливка + толстая обводка + толщина к точке схода (в плоском режиме — жёсткая тень со смещением).
+function card(g, x, y, w, h, o = {}) {
+  const r = o.r ?? U * 0.018, sh = o.sh ?? SH;
+  if (sh > 0 && DEPTH > 0) box3d(g, x, y, w, h, r, sh * 2, o.shadow ?? STYLE.accent, o.edge ?? STYLE.line);
+  else if (sh > 0) { g.fillStyle = o.shadow ?? STYLE.accent; rr(g, x + sh, y + sh, w, h, r); g.fill(); }
+  g.fillStyle = o.fill ?? CARD; rr(g, x, y, w, h, r); g.fill();
+  g.strokeStyle = o.border ?? STYLE.line; g.lineWidth = o.lw ?? LW; rr(g, x, y, w, h, r); g.stroke();
+}
+function setFont(g, size, weight = 700, family = STYLE.font) {
+  g.font = `${weight} ${Math.round(size)}px ${family}`;
+  try { g.fontStretch = family === STYLE.font ? 'condensed' : 'normal'; } catch (e) { /* старый Chrome */ }
+}
+function wrap(g, str, maxW) {
+  const words = String(str || '').split(/\s+/).filter(Boolean); const lines = []; let line = '';
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (g.measureText(test).width > maxW && line) { lines.push(line); line = w; } else line = test;
+  }
+  if (line) lines.push(line); return lines;
+}
+// Разметка текста: строки и слова с шириной. Отдельно от рисования — чтобы заранее знать высоту блока.
+function layText(g, str, size, maxW, o = {}) {
+  const weight = o.weight ?? 700, family = o.family ?? STYLE.font;
+  setFont(g, size, weight, family);
+  const rows = wrap(g, str, maxW).map((l) => {
+    const ws = l.split(' ').map((w) => ({ w, width: g.measureText(w).width }));
+    return { ws, width: g.measureText(l).width };
+  });
+  const lh = size * (o.lh ?? (family === STYLE.font ? 1.02 : 1.22));
+  return { rows, size, lh, weight, family, space: g.measureText(' ').width, h: rows.length * lh,
+           w: Math.max(0, ...rows.map((r) => r.width)), n: rows.reduce((a, r) => a + r.ws.length, 0),
+           chars: rows.reduce((a, r) => a + r.ws.reduce((b, w) => b + w.w.length + 1, 0), 0) };
+}
+function fitText(g, str, size, maxW, maxLines, o = {}) {
+  let L = null;
+  for (let s = size; s > size * 0.4; s *= 0.92) { L = layText(g, str, s, maxW, o); if (L.rows.length <= maxLines && L.w <= maxW) return L; }
+  return L;
+}
+// Рисует размеченный текст. y — верх блока. mode: rise (слова выезжают снизу из-под маски), type (печатается), none.
+// hl(word) → true: слово акцентного цвета с маркерным подчёркиванием, которое прорисовывается слева направо.
+function drawText(g, L, x, y, k, o = {}) {
+  setFont(g, L.size, L.weight, L.family); g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+  const mode = o.mode || 'rise'; const budget = k * L.chars; let idx = 0, used = 0, endX = x, endY = y + L.size;
+  const color = o.color || STYLE.fg;
+  L.rows.forEach((row, ri) => {
+    let cx = o.align === 'center' ? x - row.width / 2 : (o.align === 'right' ? x - row.width : x);
+    const base = y + ri * L.lh + L.size * 0.86;
+    for (const wd of row.ws) {
+      let text = wd.w, a = 1, dy = 0, wk = 1;
+      if (mode === 'rise') { wk = clamp(k * (L.n + 3) / 4 - idx / 4); a = EASE.out(clamp(wk * 2)); dy = (1 - EASE.out(wk)) * L.size * 0.9; }
+      else if (mode === 'type') { const left = budget - used; if (left <= 0) text = ''; else if (left < wd.w.length) text = wd.w.slice(0, Math.floor(left)); used += wd.w.length + 1; }
+      if (text) {
+        g.save(); g.globalAlpha = a * (o.alpha ?? 1);
+        if (mode === 'rise') { g.beginPath(); g.rect(cx - L.size, base - L.size * 1.05, wd.width + L.size * 2, L.size * 1.35); g.clip(); }
+        const isHl = o.hl && o.hl(wd.w);
+        if (o.depth) text3d(g, text, cx, base + dy, o.depth);
+        if (isHl) {
+          const hk = EASE.inOut(clamp(wk * 1.8 - 0.7)), th = Math.max(3, L.size * 0.11);
+          g.fillStyle = o.hlLine || STYLE.accent2; g.fillRect(cx, base + L.size * 0.1, wd.width * hk, th);
+          g.fillStyle = o.hlColor || STYLE.accent;
+        } else g.fillStyle = color;
+        g.fillText(text, cx, base + dy); g.restore();
+        endX = cx + g.measureText(text).width; endY = base;
+      }
+      cx += wd.width + L.space; idx++;
+    }
+  });
+  return { h: L.h, x: endX, y: endY };
+}
+function emoji(g, ch, x, y, size) {
+  g.save(); g.fillStyle = '#000'; g.font = `${Math.round(size)}px ${STYLE.fontEmoji}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(ch, x, y + size * 0.06); g.restore();
+}
+// Стикер: цветная наклейка под углом с текстом заглавными.
+function sticker(g, text, x, y, size, o = {}) {
+  setFont(g, size, 700); const tw = g.measureText(text).width; const px = size * 0.45, h = size * 1.45, w = tw + px * 2;
+  const col = o.color ?? STYLE.accent2, rot = o.rot ?? -0.04, s = o.scale ?? 1;
+  const ox = o.align === 'center' ? x : x + w / 2;
+  g.save(); g.translate(ox, y + h / 2); g.rotate(rot); g.scale(s, s);
+  if (DEPTH > 0) box3d(g, -w / 2, -h / 2, w, h, 0, SH * 0.8, o.depthColor ?? mix(col, '#000000', 0.18), STYLE.line);
+  else { g.fillStyle = STYLE.line; g.fillRect(-w / 2 + SH * 0.6, -h / 2 + SH * 0.6, w, h); }
+  g.fillStyle = col; g.fillRect(-w / 2, -h / 2, w, h);
+  g.fillStyle = onColor(col); g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, 0, size * 0.06);
+  g.restore(); return { w, h };
+}
+
+// ── Данные сцены ────────────────────────────────────────────────────────────
+function ITEMS(sc) {
+  if (sc._items) return sc._items;
+  return (sc._items = (sc.items || []).map((it) => {
+    if (it && typeof it === 'object') return { label: String(it.label ?? it.text ?? ''), value: it.value, note: String(it.note ?? '') };
+    const s = String(it); const m = s.match(/^(.+?)\s+[—–-]\s+(.+)$/) || s.match(/^(.+?):\s+(.+)$/);
+    return m ? { label: m[1], note: m[2], value: parseNum(m[2]) } : { label: s, note: '', value: undefined };
+  }).filter((x) => x.label));
+}
+function HL(sc, lastByDefault) {             // какие слова заголовка выделить
+  let h = sc.highlight;
+  if (!h && lastByDefault) { const ws = String(sc.heading || '').split(/\s+/).filter(Boolean); if (ws.length > 1) h = ws[ws.length - 1]; }
+  if (!h) return null;
+  const toks = (Array.isArray(h) ? h : String(h).split(/\s+/)).map(norm).filter(Boolean);
+  return (w) => { const n = norm(w); return !!n && toks.some((x) => { const c = Math.max(4, x.length - 2); return x === n || (x.length >= 5 && n.length >= c && n.slice(0, c) === x.slice(0, c)); }); };
+}
+// Когда показывать пункт: в момент, когда диктор его произносит (по таймингу слов), иначе равномерно по сцене.
+function itemTimes(sc, items, t0 = 0.45) {
+  const words = sceneWords(sc).map((w) => ({ n: norm(w.w), s: w.s }));
+  const n = items.length, span = Math.max(0.6, sc.duration * 0.62 - t0); const out = []; let last = t0 - 0.3;
+  items.forEach((it, i) => {
+    let tt = t0 + span * i / Math.max(1, n);
+    const keys = String(it.label).split(/\s+/).map(norm).filter((x) => x.length >= 4 || /\d/.test(x));
+    const hit = words.find((w) => w.s > last + 0.05 && keys.some((k) => w.n.startsWith(k.slice(0, Math.max(3, k.length - 2)))));
+    if (hit) tt = Math.max(0.25, hit.s - 0.2);
+    tt = Math.min(Math.max(tt, last + 0.22), Math.max(0.3, sc.duration - 1.0));
+    out.push(tt); last = tt;
+  });
+  return out;
+}
+// Вертикальная «стопка» блоков по центру BOX: [{h, draw(y)}]
+function stack(parts, gap, box = BOX) {
+  parts = parts.filter((p) => p && p.h > 0);
+  const total = parts.reduce((a, p) => a + p.h, 0) + gap * Math.max(0, parts.length - 1);
+  let y = box.y + (box.h - total) / 2;
+  for (const p of parts) { p.draw(y); y += p.h + gap; }
+}
+function kickerPart(g, sc, t, x = AX, align = 'left') {
+  if (!sc.kicker) return null;
+  const size = U * (VERTICAL ? 0.04 : 0.034);
+  return { h: size * 1.45, draw: (y) => {
+    cue('pop', 0.03, { pitch: 1.35, gain: 0.55, pan: -0.3 });
+    const e = EASE.back(at(t, 0, 0.45)); if (e <= 0) return;
+    sticker(g, UP(sc.kicker), x, y, size, { scale: e, align, rot: -0.035 });
+  } };
+}
+function headingPart(g, sc, t, o = {}) {
+  const str = o.str ?? sc.heading; if (!str) return null;
+  const L = fitText(g, UP(str), o.size ?? U * (VERTICAL ? 0.13 : 0.11), o.w ?? BOX.w, o.lines ?? 4, { weight: o.weight ?? 700 });
+  return { h: L.h, L, draw: (y) => {
+    cue('thud', (o.t0 ?? 0.12) + 0.06, { gain: o.size && o.size < U * 0.1 ? 0.7 : 1 });
+    return drawText(g, L, o.x ?? AX, y, at(t, o.t0 ?? 0.12, o.dur ?? 0.8), { align: o.align ?? 'left', hl: o.hl ?? HL(sc), color: o.color, depth: L.size * 0.085 });
+  } };
+}
+function textPart(g, sc, t, o = {}) {
+  const str = o.str ?? sc.text; if (!str) return null;
+  const L = fitText(g, str, o.size ?? U * (VERTICAL ? 0.046 : 0.04), o.w ?? BOX.w * 0.92, o.lines ?? 4, { weight: 500, family: STYLE.fontText });
+  return { h: L.h, draw: (y) => {
+    cue('soft', o.t0 ?? 0.7);
+    const e = EASE.out(at(t, o.t0 ?? 0.7, 0.5)); if (e <= 0) return;
+    g.save(); g.globalAlpha = e; g.translate(0, (1 - e) * U * 0.02);
+    drawText(g, L, o.x ?? AX, y, 1, { mode: 'none', align: o.align ?? 'left', color: STYLE.muted }); g.restore();
+  } };
+}
+function iconPart(g, sc, t, size = U * 0.16, x = AX) {
+  if (!sc.icon) return null;
+  return { h: size, draw: (y) => {
+    cue('pop', 0.12, { pitch: 0.8, gain: 0.8 });
+    const e = at(t, 0.05, 0.5); if (e <= 0) return;
+    g.save(); g.translate(x + size / 2, y + size / 2 + Math.sin(t * 2.2) * size * 0.03); fromDepth(g, e, 0, 0, 1.6); g.rotate(0.06 + Math.sin(t * 1.4) * 0.03);
+    card(g, -size / 2, -size / 2, size, size, { fill: STYLE.accent3, shadow: STYLE.line, sh: SH * 0.7 });
+    emoji(g, sc.icon, 0, 0, size * 0.56); g.restore();
+  } };
+}
+
+// ── Человечки: пересказ переписки ───────────────────────────────────────────
+// FILM.cast = [{name, label?, color?, acc?}] — участники (acc: glasses cap beard spiky headphones beanie mustache fringe).
+// Сцена people: sc.cast — кто на сцене, sc.lines = [{who, say, mood?, icon?, key?}]. Реплика всплывает пузырём,
+// когда диктор называет говорящего (или слово key); говорящий оживает — рот, жест, настроение
+// (talk laugh shock think angry sad proud wave), остальные поворачиваются к нему.
+const CAST_COLORS = ['#c8ff3c', '#ff5a3c', '#5cc8ff', '#ffd23f', '#ff6fd8', '#a58bff', '#3cffb4', '#ff9d3c'];
+const hashStr = (s) => { let h = 7; for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h; };
+const CAST = {};
+(FILM.cast || []).forEach((p, i) => { CAST[p.name] = Object.assign({ color: CAST_COLORS[i % CAST_COLORS.length], acc: '', label: p.name }, p); });
+function person(name) {
+  if (!CAST[name]) CAST[name] = { name, label: name, color: CAST_COLORS[hashStr(name) % CAST_COLORS.length], acc: '' };
+  return CAST[name];
+}
+// Когда диктор называет слово: начало слова, совпадающее с ключом без последней буквы (падежи: Семёна, Юрию).
+function wordTime(sc, key, after) {
+  const k = norm(key); if (!k) return null; const pre = k.slice(0, Math.max(3, k.length - 1));
+  const w = sceneWords(sc).find((x) => x.s > after && norm(x.w).startsWith(pre));
+  return w ? w.s : null;
+}
+function stickman(g, x, gy, s, p, o) {
+  const t = o.t, mood = o.mood || 'idle', act = !!o.active, ph = (hashStr(p.name) % 628) / 100;
+  const INK = '#15161a', skin = mix(p.color, '#ffffff', 0.62);
+  let bob = Math.sin(t * 2.1 + ph) * s * 0.008, jx = 0, lean = 0;
+  if (o.speaking) bob -= Math.abs(Math.sin(t * 7.5 + ph)) * s * 0.022;
+  if (act && mood === 'laugh') { jx = Math.sin(t * 38) * s * 0.01; bob -= Math.abs(Math.sin(t * 10)) * s * 0.03; lean = 0.06 * Math.sin(t * 5); }
+  if (act && mood === 'angry') bob -= Math.abs(Math.sin(t * 9)) * s * 0.045;
+  if (act && mood === 'shock') bob -= s * 0.03 * EASE.out(clamp((t - o.since) * 4));
+  if (act && mood === 'sad') lean = -0.05;
+  if (act && mood === 'proud') lean = -0.04;
+  const lw = Math.max(3, s * 0.042), r = s * 0.13;
+  const hip = { x: x + jx, y: gy - s * 0.38 + bob };
+  const neck = { x: hip.x + lean * s * 0.4, y: gy - s * 0.7 + bob };
+  const head = { x: neck.x + lean * s * 0.25, y: neck.y - r * 1.02 + (act && mood === 'sad' ? r * 0.12 : 0) };
+  const sh = { x: neck.x, y: neck.y + s * 0.05 };
+  g.save();
+  g.fillStyle = hexA('#000000', 0.3); g.beginPath(); g.ellipse(x, gy + s * 0.012, s * 0.2, s * 0.032, 0, 0, 7); g.fill();
+  if (act) {                                       // подсветка говорящего
+    const grd = g.createRadialGradient(x, gy - s * 0.5, 0, x, gy - s * 0.5, s * 0.7);
+    grd.addColorStop(0, hexA(p.color, 0.28)); grd.addColorStop(1, hexA(p.color, 0));
+    g.fillStyle = grd; g.fillRect(x - s * 0.8, gy - s * 1.25, s * 1.6, s * 1.3);
+  }
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  const seg = (a, b, w = lw, col = STYLE.fg) => { g.strokeStyle = col; g.lineWidth = w; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke(); };
+  const step = act && mood === 'angry' ? Math.sin(t * 18) * s * 0.03 : 0;
+  seg(hip, { x: x - s * 0.13 + step, y: gy }); seg(hip, { x: x + s * 0.13 - step, y: gy });
+  // руки: кисти по настроению, локоть — изгиб наружу
+  const wave = Math.sin(t * 7 + ph);
+  let L = { x: sh.x - s * 0.15, y: sh.y + s * 0.27 }, R = { x: sh.x + s * 0.15, y: sh.y + s * 0.27 }, bend = 0.035;
+  const pose = act ? mood : (o.mood === 'wave' ? 'wave' : 'idle');
+  if (pose === 'shock') { L = { x: sh.x - s * 0.24, y: sh.y - s * 0.25 }; R = { x: sh.x + s * 0.24, y: sh.y - s * 0.25 + wave * s * 0.015 }; }
+  else if (pose === 'laugh') { L = { x: sh.x - s * 0.05, y: sh.y + s * 0.2 }; R = { x: sh.x + s * 0.06, y: sh.y + s * 0.22 }; bend = 0.07; }
+  else if (pose === 'think') { R = { x: head.x + r * 0.35, y: head.y + r * 1.15 }; bend = 0.08; }
+  else if (pose === 'angry') { L = { x: sh.x - s * 0.21, y: sh.y - s * 0.13 + wave * s * 0.04 }; R = { x: sh.x + s * 0.21, y: sh.y - s * 0.13 - wave * s * 0.04 }; }
+  else if (pose === 'sad') { L = { x: sh.x - s * 0.08, y: sh.y + s * 0.3 }; R = { x: sh.x + s * 0.08, y: sh.y + s * 0.3 }; }
+  else if (pose === 'proud') { L = { x: sh.x - s * 0.06, y: hip.y - s * 0.01 }; R = { x: sh.x + s * 0.06, y: hip.y - s * 0.01 }; bend = 0.12; }
+  else if (pose === 'wave') { R = { x: sh.x + s * 0.22 + wave * s * 0.05, y: sh.y - s * 0.22 }; }
+  else if (pose === 'talk') { R = { x: sh.x + s * 0.25, y: sh.y - s * 0.06 + wave * s * 0.06 }; L = { x: sh.x - s * 0.17, y: sh.y + s * 0.22 }; }
+  const arm = (hand, dir) => {
+    const mx = (sh.x + hand.x) / 2, my = (sh.y + hand.y) / 2, dx = hand.x - sh.x, dy = hand.y - sh.y, len = Math.hypot(dx, dy) || 1;
+    let nx = -dy / len, ny = dx / len; if (nx * dir < 0) { nx = -nx; ny = -ny; }
+    const el = { x: mx + nx * s * bend, y: my + ny * s * bend };
+    g.strokeStyle = STYLE.fg; g.lineWidth = lw; g.beginPath(); g.moveTo(sh.x, sh.y); g.lineTo(el.x, el.y); g.lineTo(hand.x, hand.y); g.stroke();
+  };
+  arm(L, -1);
+  // туловище — «футболка» цвета участника с обводкой
+  seg(neck, hip, lw * 3.3, STYLE.fg); seg(neck, hip, lw * 2.4, p.color);
+  arm(R, 1);
+  if (o.icon && act) {                             // предмет в руке (телефон, самолёт…)
+    const e = EASE.back(clamp((t - o.since) * 3));
+    if (e > 0) { g.save(); g.translate(R.x, R.y - s * 0.07); g.scale(e, e); g.rotate(Math.sin(t * 3) * 0.08); emoji(g, o.icon, 0, 0, s * 0.2); g.restore(); }
+  }
+  // голова
+  g.fillStyle = skin; g.strokeStyle = STYLE.fg; g.lineWidth = lw * 0.8;
+  g.beginPath(); g.arc(head.x, head.y, r, 0, 7); g.fill(); g.stroke();
+  const acc = p.acc || '';
+  g.fillStyle = INK; g.strokeStyle = INK;
+  if (acc === 'beard') { g.fillStyle = '#4a3426'; g.beginPath(); g.arc(head.x, head.y, r * 0.98, 0.12 * Math.PI, 0.88 * Math.PI); g.closePath(); g.fill(); }
+  const lx = (o.look || 0) * r * 0.16, ey = head.y - r * 0.08, ex = r * 0.36;
+  const blink = ((t + ph * 1.7) % 3.9) < 0.12;
+  g.lineWidth = Math.max(2, r * 0.1);
+  for (const sx of [-1, 1]) {
+    const cx = head.x + sx * ex + lx;
+    if (blink && !(act && mood === 'shock')) { seg({ x: cx - r * 0.1, y: ey }, { x: cx + r * 0.1, y: ey }, r * 0.08, INK); }
+    else if (act && mood === 'laugh') { g.lineWidth = r * 0.09; g.beginPath(); g.arc(cx, ey + r * 0.06, r * 0.12, 1.15 * Math.PI, 1.85 * Math.PI); g.stroke(); }
+    else if (act && mood === 'shock') { g.fillStyle = '#ffffff'; g.beginPath(); g.arc(cx, ey, r * 0.17, 0, 7); g.fill(); g.lineWidth = r * 0.06; g.stroke(); g.fillStyle = INK; g.beginPath(); g.arc(cx, ey, r * 0.07, 0, 7); g.fill(); }
+    else { g.fillStyle = INK; g.beginPath(); g.arc(cx, ey, r * 0.085, 0, 7); g.fill(); }
+    if (act && mood === 'angry') seg({ x: cx - sx * r * 0.18, y: ey - r * 0.3 }, { x: cx + sx * r * 0.12, y: ey - r * 0.16 }, r * 0.09, INK);
+    if (act && mood === 'sad') seg({ x: cx - sx * r * 0.16, y: ey - r * 0.18 }, { x: cx + sx * r * 0.12, y: ey - r * 0.3 }, r * 0.08, INK);
+  }
+  const my = head.y + r * 0.42, mx = head.x + lx * 0.6, mouthCol = acc === 'beard' ? '#f4e6d6' : INK;
+  g.strokeStyle = mouthCol; g.fillStyle = mouthCol; g.lineWidth = r * 0.09;
+  if (o.speaking) { const oh = r * (0.06 + 0.16 * Math.abs(Math.sin(t * 15 + ph))); g.fillStyle = '#5a1620'; g.beginPath(); g.ellipse(mx, my, r * 0.2, oh, 0, 0, 7); g.fill(); g.lineWidth = r * 0.06; g.stroke(); }
+  else if (act && mood === 'laugh') { g.fillStyle = '#5a1620'; g.beginPath(); g.arc(mx, my - r * 0.08, r * 0.26, 0, Math.PI); g.closePath(); g.fill(); }
+  else if (act && mood === 'shock') { g.fillStyle = '#5a1620'; g.beginPath(); g.ellipse(mx, my, r * 0.12, r * 0.17, 0, 0, 7); g.fill(); }
+  else if (act && (mood === 'sad' || mood === 'angry')) { g.beginPath(); g.arc(mx, my + r * 0.16, r * 0.18, 1.2 * Math.PI, 1.8 * Math.PI); g.stroke(); }
+  else if (act && mood === 'think') { seg({ x: mx - r * 0.12, y: my }, { x: mx + r * 0.14, y: my - r * 0.04 }, r * 0.08, mouthCol); }
+  else { g.beginPath(); g.arc(mx, my - r * 0.14, r * 0.2, 0.2 * Math.PI, 0.8 * Math.PI); g.stroke(); }
+  // аксессуары — чтобы участников различали не только по цвету
+  g.fillStyle = INK; g.strokeStyle = INK;
+  const dark = mix(p.color, '#000000', 0.45);
+  if (acc === 'glasses') { g.lineWidth = r * 0.08; for (const sx of [-1, 1]) { g.beginPath(); g.arc(head.x + sx * ex + lx, ey, r * 0.24, 0, 7); g.stroke(); } seg({ x: head.x - ex + r * 0.24 + lx, y: ey }, { x: head.x + ex - r * 0.24 + lx, y: ey }, r * 0.07, INK); }
+  if (acc === 'cap') { g.fillStyle = dark; g.beginPath(); g.arc(head.x, head.y - r * 0.18, r * 1.02, Math.PI * 1.02, Math.PI * 1.98); g.closePath(); g.fill(); g.fillRect(head.x - r * 1.5, head.y - r * 0.3, r * 1.0, r * 0.16); }
+  if (acc === 'beanie') { g.fillStyle = dark; g.beginPath(); g.arc(head.x, head.y - r * 0.2, r * 1.04, Math.PI, 0); g.closePath(); g.fill(); g.fillStyle = p.color; g.fillRect(head.x - r * 1.06, head.y - r * 0.32, r * 2.12, r * 0.22); g.beginPath(); g.arc(head.x, head.y - r * 1.3, r * 0.2, 0, 7); g.fill(); }
+  if (acc === 'spiky') { g.fillStyle = INK; g.beginPath(); g.moveTo(head.x - r * 0.95, head.y - r * 0.3); for (let i = 0; i <= 6; i++) { const a = Math.PI * (1.08 + i * 0.14); g.lineTo(head.x + Math.cos(a) * r * (i % 2 ? 1.5 : 1.0), head.y + Math.sin(a) * r * (i % 2 ? 1.5 : 1.0)); } g.lineTo(head.x + r * 0.95, head.y - r * 0.3); g.closePath(); g.fill(); }
+  if (acc === 'fringe') { g.fillStyle = '#6b4a2b'; g.beginPath(); g.arc(head.x, head.y, r * 1.03, Math.PI * 1.05, Math.PI * 1.95); g.lineTo(head.x + r * 0.5, head.y - r * 0.38); g.lineTo(head.x - r * 0.1, head.y - r * 0.5); g.lineTo(head.x - r * 0.6, head.y - r * 0.36); g.closePath(); g.fill(); }
+  if (acc === 'headphones') { g.lineWidth = r * 0.16; g.strokeStyle = INK; g.beginPath(); g.arc(head.x, head.y - r * 0.05, r * 1.14, Math.PI * 1.08, Math.PI * 1.92); g.stroke(); g.fillStyle = p.color; for (const sx of [-1, 1]) { rr(g, head.x + sx * r * 1.05 - r * 0.2, head.y - r * 0.25, r * 0.4, r * 0.55, r * 0.15); g.fill(); g.lineWidth = r * 0.07; g.stroke(); } }
+  if (acc === 'mustache') { g.fillStyle = '#4a3426'; for (const sx of [-1, 1]) { g.beginPath(); g.ellipse(head.x + lx * 0.6 + sx * r * 0.17, head.y + r * 0.27, r * 0.2, r * 0.08, sx * 0.25, 0, 7); g.fill(); } }
+  // значок над головой: «!» удивление, «?» раздумье, «ХА» смех
+  const mark = act ? { shock: '!', think: '?', laugh: 'ХА', angry: '#!' }[mood] : null;
+  if (mark) {
+    const e = EASE.back(clamp((t - o.since) * 3.5)); setFont(g, r * (mark.length > 1 ? 0.9 : 1.3), 700);
+    g.save(); g.translate(head.x + r * 0.9, head.y - r * 1.45 + Math.sin(t * 6) * r * 0.06); g.rotate(0.15); g.scale(e, e);
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineWidth = r * 0.16; g.strokeStyle = STYLE.bg; g.strokeText(mark, 0, 0);
+    g.fillStyle = STYLE.accent; g.fillText(mark, 0, 0); g.restore();
+  }
+  g.restore();
+  return { headTop: head.y - r * (acc === 'spiky' ? 1.5 : 1.1), headX: head.x };
+}
+
+// ── Макеты сцен ─────────────────────────────────────────────────────────────
+// draw(g, sc, t, k): t — секунды внутри сцены, k — 0..1. Рисуют только содержимое (фон общий).
+const LAYOUTS = {
+  title(g, sc, t) {
+    stack([
+      iconPart(g, sc, t, U * 0.17),
+      kickerPart(g, sc, t),
+      headingPart(g, sc, t, { size: U * (VERTICAL ? 0.17 : 0.14), lines: 4, hl: HL(sc, true), t0: 0.05, dur: 0.9 }),
+      textPart(g, sc, t, { size: U * 0.048 }),
+    ], U * 0.045);
+  },
+
+  statement(g, sc, t) {
+    stack([
+      iconPart(g, sc, t),
+      kickerPart(g, sc, t),
+      headingPart(g, sc, t, { str: sc.heading || sc.text, size: U * (VERTICAL ? 0.125 : 0.1), lines: 5 }),
+      sc.heading ? textPart(g, sc, t) : null,
+    ], U * 0.045);
+  },
+
+  question(g, sc, t) {          // вопрос печатается крупно, курсор-блок; за ним вращается огромный «?»
+    const q = UP(sc.heading || sc.text || '');
+    const L = fitText(g, q, U * (VERTICAL ? 0.13 : 0.11), BOX.w, 5, { weight: 700 });
+    const typeDur = clamp(q.length * 0.045, 0.6, Math.max(0.6, sc.duration * 0.5));
+    const e0 = EASE.back(at(t, 0, 0.7));
+    cue('thud', 0.08, { gain: 0.75, pitch: 0.85 });
+    g.save(); g.translate(BOX.x + BOX.w * 0.78, CY - BOX.h * 0.1); g.rotate(0.18 + t * 0.12); g.scale(e0, e0);
+    setFont(g, U * 0.9, 700); g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = hexA(STYLE.accent, 0.16); g.fillText('?', 0, 0); g.restore();
+    stack([
+      kickerPart(g, sc, t),
+      { h: L.h, draw: (y) => {
+        cue('type', 0.3, { dur: typeDur, n: q.replace(/\s+/g, '').length });
+        const k = at(t, 0.3, typeDur); const end = drawText(g, L, AX, y, k, { mode: 'type', hl: HL(sc), depth: L.size * 0.085 });
+        if (k < 1 || Math.floor(t * 2.4) % 2 === 0) { g.fillStyle = STYLE.accent; g.fillRect(end.x + L.size * 0.08, end.y - L.size * 0.78, L.size * 0.42, L.size * 0.86); }
+      } },
+      sc.heading && sc.text ? textPart(g, sc, t, { t0: 0.4 + typeDur }) : null,
+    ], U * 0.05);
+  },
+
+  bullets(g, sc, t) {           // карточки с номерами «01», выезжают по мере того, как их называет диктор
+    const items = ITEMS(sc).slice(0, 5); const times = itemTimes(sc, items);
+    const size = U * (VERTICAL ? 0.05 : 0.04), pad = size * 0.7, num = size * 1.9;
+    const active = times.reduce((a, tt, i) => (t >= tt ? i : a), -1);
+    const parts = [kickerPart(g, sc, t), headingPart(g, sc, t, { size: U * (VERTICAL ? 0.1 : 0.08), lines: 3 })];
+    items.forEach((it, i) => {
+      const L = layText(g, it.note ? `${it.label}: ${it.note}` : it.label, size, BOX.w - pad * 3 - num - SH, { weight: 600, family: STYLE.fontText });
+      const ch = Math.max(L.h, size * 1.3) + pad * 1.6;
+      parts.push({ h: ch, draw: (y) => {
+        cue('swish', times[i], { dur: 0.24, gain: 0.5, pitch: 0.9 + i * 0.05 });
+        cue('pop', times[i] + 0.17, { pitch: NOTE(i), i });
+        const e = at(t, times[i], 0.5); if (e <= 0) return;
+        g.save(); fromDepth(g, e, BOX.x + (BOX.w - SH) / 2, y + ch / 2, 2.4);
+        const col = PALETTE[i % PALETTE.length];
+        card(g, BOX.x, y, BOX.w - SH, ch, { shadow: i === active ? col : STYLE.line, sh: i === active ? SH : SH * 0.5 });
+        setFont(g, num * 0.62, 700); g.fillStyle = col; g.textAlign = 'left'; g.textBaseline = 'middle';
+        g.fillText(String(i + 1).padStart(2, '0'), BOX.x + pad, y + ch / 2 + size * 0.05);
+        drawText(g, L, BOX.x + pad * 1.6 + num, y + (ch - L.h) / 2, 1, { mode: 'none' });
+        g.restore();
+      } });
+    });
+    stack(parts, U * 0.03);
+  },
+
+  stat(g, sc, t) {              // огромное число-счётчик; проценты — толстая шкала, остальное — линейка с делениями
+    const v = parseNum(sc.value); const dec = decimals(sc.value);
+    const dur = Math.min(1.6, sc.duration * 0.5); const kk = EASE.out(at(t, 0.2, dur));
+    const sfx = String(sc.suffix || ''), pfx = String(sc.prefix || '');
+    const pct = sfx.trim() === '%' && v > 0 && v <= 100;
+    const full = `${pfx}${fmtNum(isNaN(v) ? 0 : v, dec)}${sfx}`, str = `${pfx}${fmtNum(isNaN(v) ? 0 : v * kk, dec)}${sfx}`;
+    setFont(g, U * 0.4, 700); const size = U * 0.4 * Math.min(1, BOX.w / Math.max(1, g.measureText(full).width));
+    const parts = [kickerPart(g, sc, t), iconPart(g, sc, t, U * 0.14)];
+    parts.push({ h: size * 0.9, draw: (y) => {
+      if (!isNaN(v) && v !== 0) { cue('count', 0.2, { dur, pitch: 1 }); cue('ding', 0.2 + dur - 0.02, { pitch: 1.5 }); }
+      const pulse = 1 + 0.05 * Math.sin(clamp(at(t, 0.2 + dur, 0.3)) * Math.PI);
+      g.save(); setFont(g, size, 700); const fw = g.measureText(full).width;
+      fromDepth(g, at(t, 0, 0.55), AX + fw / 2, y + size * 0.45, 1.6);
+      g.translate(AX, y + size * 0.45); g.scale(pulse, pulse);
+      g.textAlign = 'left'; g.textBaseline = 'middle';
+      if (DEPTH > 0) text3d(g, str, 0, size * 0.02, size * 0.1, STYLE.line === STYLE.fg && !LIGHT ? EXTR : STYLE.line);
+      else { g.fillStyle = STYLE.line; g.fillText(str, SH * 0.8, size * 0.02 + SH * 0.8); }
+      g.fillStyle = STYLE.accent; g.fillText(str, 0, size * 0.02); g.restore();
+    } });
+    const barH = U * 0.05;
+    parts.push({ h: barH, draw: (y) => {
+      if (pct) {
+        card(g, AX, y, BOX.w - SH, barH, { fill: CARD, sh: SH * 0.6, shadow: STYLE.line, r: 0 });
+        g.fillStyle = STYLE.accent2; g.fillRect(AX + LW, y + LW, (BOX.w - SH - 2 * LW) * (v / 100) * kk, barH - 2 * LW);
+      } else {
+        const n = 24, w = BOX.w - SH;
+        for (let i = 0; i <= n; i++) {
+          const on = i / n <= kk; const big = i % 6 === 0;
+          g.fillStyle = on ? STYLE.accent2 : hexA(STYLE.fg, 0.2);
+          g.fillRect(AX + (w * i) / n - LW / 2, y + (big ? 0 : barH * 0.4), LW, big ? barH : barH * 0.6);
+        }
+      }
+    } });
+    parts.push(headingPart(g, sc, t, { size: U * (VERTICAL ? 0.085 : 0.07), lines: 3, t0: 0.5 }));
+    parts.push(textPart(g, sc, t, { t0: 0.9 }));
+    stack(parts, U * 0.035);
+  },
+
+  bars(g, sc, t) {              // столбики с обводкой и жёсткой тенью: растут по очереди, значения считаются
+    const items = ITEMS(sc).filter((it) => !isNaN(parseNum(it.value))).slice(0, 6);
+    const vals = items.map((it) => parseNum(it.value)); const max = Math.max(1e-9, ...vals);
+    const times = itemTimes(sc, items, 0.5); const top = vals.indexOf(Math.max(...vals));
+    const size = U * (VERTICAL ? 0.05 : 0.04), barH = size * 1.1, rowH = size * 1.25 + barH + size * 0.3;
+    const parts = [kickerPart(g, sc, t), headingPart(g, sc, t, { size: U * (VERTICAL ? 0.1 : 0.08), lines: 3 })];
+    const unit = (v, i) => `${sc.prefix || ''}${fmtNum(v, decimals(items[i].value))}${sc.suffix || ''}`;
+    items.forEach((it, i) => parts.push({ h: rowH, draw: (y) => {
+      cue('pop', times[i], { pitch: NOTE(i), i, gain: 0.8 });
+      if (vals[i]) cue('count', times[i] + 0.03, { dur: 0.8, pitch: 0.85 + (vals[i] / max) * 0.5, gain: 0.85 });
+      const e = at(t, times[i], 0.8), ee = EASE.out(e); if (e <= 0) return;
+      const col = i === top ? STYLE.accent : PALETTE[1 + (i % 2)];
+      g.save(); g.globalAlpha = EASE.out(at(t, times[i], 0.2));
+      setFont(g, size, 600, STYLE.fontText); g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillStyle = STYLE.fg;
+      g.fillText(it.label, BOX.x, y + size);
+      setFont(g, size * 1.15, 700); g.textAlign = 'right'; g.fillStyle = i === top ? STYLE.accent : STYLE.fg;
+      g.fillText(unit(vals[i] * ee, i), BOX.x + BOX.w - SH, y + size * 1.02);
+      const by = y + size * 1.3, bw = Math.max(barH, (BOX.w - SH) * (vals[i] / max) * ee);
+      g.fillStyle = hexA(STYLE.fg, 0.1); g.fillRect(BOX.x, by, BOX.w - SH, barH);
+      card(g, BOX.x, by, bw, barH, { fill: col, shadow: STYLE.line, sh: SH * 0.6, r: 0 });
+      g.restore();
+    } }));
+    stack(parts, U * 0.03);
+  },
+
+  compare(g, sc, t) {           // два варианта: друг под другом (9:16) или рядом (16:9), между ними стикер «VS»
+    const items = ITEMS(sc).slice(0, 2); if (items.length < 2) return LAYOUTS.statement(g, sc, t);
+    const times = itemTimes(sc, items, 0.4).map((tt, i) => Math.min(tt, 0.5 + i * 0.9));   // пара нужна целиком
+    const vals = items.map((it) => parseNum(it.value));
+    const win = !isNaN(vals[0]) && !isNaN(vals[1]) && vals[0] !== vals[1] ? (vals[0] > vals[1] ? 0 : 1) : -1;
+    const gap = U * 0.09; const cw = (VERTICAL ? BOX.w : (BOX.w - gap) / 2) - SH;
+    // Содержимое карточек размечаем заранее: высота карточки — по самому высокому содержимому, текст не вылезает за рамку.
+    const ig = U * 0.018, pad = U * 0.04, vs = U * (VERTICAL ? 0.13 : 0.12);
+    const content = items.map((it, i) => {
+      const lab = fitText(g, UP(it.label), U * (VERTICAL ? 0.065 : 0.06), cw * 0.86, 2, { weight: 700 });
+      const nt = it.note ? fitText(g, it.note, U * (VERTICAL ? 0.042 : 0.038), cw * 0.86, 2, { weight: 500, family: STYLE.fontText }) : null;
+      return { lab, nt, has: !isNaN(vals[i]) };
+    });
+    const innerH = (c) => c.lab.h + (c.has ? vs * 0.9 + ig : 0) + (c.nt ? c.nt.h + ig : 0);
+    const ch = Math.max(...content.map(innerH)) + pad * 2;
+    const drawCard = (it, i, x, y) => {
+      cue('swish', times[i], { dur: 0.3, pan: i ? 0.5 : -0.5, gain: 0.8 });
+      cue('thud', times[i] + 0.22, { gain: 0.55, pitch: 1.2 + i * 0.1, pan: i ? 0.3 : -0.3 });
+      if (content[i].has && vals[i]) cue('count', times[i] + 0.1, { dur: 0.9, pitch: 0.9 + i * 0.12, pan: i ? 0.3 : -0.3 });
+      const e = at(t, times[i], 0.5); if (e <= 0) return;
+      const c = content[i], tx = x + cw * 0.07;
+      g.save();
+      if (DEPTH > 0) {                          // карточка распахивается «дверцей» из глубины: петля у внешнего края
+        const hinge = VERTICAL ? (i ? x + cw : x) : x + cw / 2;
+        g.globalAlpha *= clamp(e * 4); swing(g, e, hinge, y + ch / 2, i ? -1 : 1); fromDepth(g, e, x + cw / 2, y + ch / 2, 0.6);
+      } else g.translate(VERTICAL ? (i ? 1 : -1) * (1 - EASE.out(e)) * W : 0, VERTICAL ? 0 : (1 - EASE.out(e)) * H * 0.5);
+      card(g, x, y, cw, ch, { shadow: PALETTE[i], sh: i === win ? SH * 1.4 : SH });
+      const inner = [{ h: c.lab.h, draw: (yy) => drawText(g, c.lab, tx, yy, 1, { mode: 'none', color: STYLE.fg }) }];
+      if (c.has) {
+        const s = `${sc.prefix || ''}${fmtNum(vals[i] * EASE.out(at(t, times[i] + 0.1, 0.9)), decimals(it.value))}${sc.suffix || ''}`;
+        inner.push({ h: vs * 0.9, draw: (yy) => { setFont(g, vs, 700); g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillStyle = PALETTE[i]; g.fillText(s, tx, yy + vs * 0.45); } });
+      }
+      if (c.nt) inner.push({ h: c.nt.h, draw: (yy) => drawText(g, c.nt, tx, yy, 1, { mode: 'none', color: STYLE.muted }) });
+      stack(inner, ig, { x, y, w: cw, h: ch });
+      g.restore();
+    };
+    const bodyH = VERTICAL ? ch * 2 + gap : ch;
+    stack([kickerPart(g, sc, t), headingPart(g, sc, t, { size: U * (VERTICAL ? 0.095 : 0.08), lines: 2 }), { h: bodyH, draw: (y) => {
+      if (VERTICAL) { drawCard(items[0], 0, BOX.x, y); drawCard(items[1], 1, BOX.x, y + ch + gap); }
+      else { drawCard(items[0], 0, BOX.x, y); drawCard(items[1], 1, BOX.x + cw + SH + gap, y); }
+      cue('pop', times[1] - 0.1, { pitch: 1.6, gain: 0.9 });
+      const e = EASE.back(at(t, times[1] - 0.15, 0.45)); if (e <= 0) return;
+      const vx = VERTICAL ? CX : BOX.x + cw + SH + gap / 2, vy = VERTICAL ? y + ch + gap / 2 : y + ch / 2;
+      sticker(g, 'VS', vx, vy - U * 0.035, U * 0.05, { align: 'center', color: STYLE.accent3, scale: e, rot: 0.08 });
+    } }], U * 0.035);
+  },
+
+  timeline(g, sc, t) {          // линия времени: квадратные отметки, годы узким шрифтом, появляются по очереди
+    const items = ITEMS(sc).slice(0, 6); const times = itemTimes(sc, items, 0.5);
+    const size = U * (VERTICAL ? 0.05 : 0.04), lx = BOX.x + U * 0.025, tx = lx + U * 0.075, tw = BOX.w - (tx - BOX.x);
+    const rows = items.map((it) => {
+      const lab = layText(g, UP(it.label), size * 1.5, tw, { weight: 700 });
+      const note = it.note ? layText(g, it.note, size, tw, { weight: 500, family: STYLE.fontText }) : null;
+      return { lab, note, h: lab.h + (note ? note.h + size * 0.15 : 0) };
+    });
+    const gap = U * (VERTICAL ? 0.045 : 0.03); const listH = rows.reduce((a, r) => a + r.h, 0) + gap * (rows.length - 1);
+    stack([kickerPart(g, sc, t), headingPart(g, sc, t, { size: U * (VERTICAL ? 0.095 : 0.08), lines: 2 }), { h: listH, draw: (y0) => {
+      let y = y0; const ys = rows.map((r) => { const c = y; y += r.h + gap; return c; });
+      const active = times.reduce((a, tt, i) => (t >= tt ? i : a), -1);
+      const my = (i) => ys[i] + rows[i].lab.size * 0.5;
+      g.fillStyle = hexA(STYLE.fg, 0.18); g.fillRect(lx - LW / 2, my(0), LW, my(rows.length - 1) - my(0));
+      if (active >= 0) { const yEnd = lerp(my(Math.max(0, active - 1)), my(active), EASE.out(at(t, times[active], 0.45))); g.fillStyle = STYLE.accent; g.fillRect(lx - LW, my(0), LW * 2, yEnd - my(0)); }
+      rows.forEach((r, i) => {
+        cue('tick', times[i] + 0.04, { pitch: NOTE(i), i, pan: -0.35 });
+        cue('soft', times[i], { dur: 0.25, gain: 0.8 });
+        const e = at(t, times[i], 0.45); if (e <= 0) return;
+        const s = U * 0.032 * EASE.back(e);
+        g.save(); g.translate(lx, my(i)); g.rotate(Math.PI / 4); g.fillStyle = i === active ? STYLE.accent : STYLE.fg; g.fillRect(-s / 2, -s / 2, s, s); g.restore();
+        g.save(); g.translate((1 - EASE.out(e)) * U * 0.08, 0); g.globalAlpha = EASE.out(e);
+        drawText(g, r.lab, tx, ys[i], 1, { mode: 'none', color: i === active ? STYLE.accent : STYLE.fg });
+        if (r.note) drawText(g, r.note, tx, ys[i] + r.lab.h + size * 0.15, 1, { mode: 'none', color: STYLE.muted });
+        g.restore();
+      });
+    } }], U * 0.035);
+  },
+
+  steps(g, sc, t) {             // цепочка: блоки со стрелками (процесс, причина → следствие)
+    const items = ITEMS(sc).slice(0, 5); const times = itemTimes(sc, items, 0.45);
+    const size = U * (VERTICAL ? 0.058 : 0.045), px = size * 0.7, arrow = U * (VERTICAL ? 0.085 : 0.07);
+    const maxW = (VERTICAL ? BOX.w : BOX.w * 0.42) - SH - px * 2;
+    const labs = items.map((it) => fitText(g, UP(it.label), size, maxW, 2, { weight: 700 }));
+    const ws = labs.map((L) => L.w + px * 2), hs = labs.map((L) => L.h + size * 0.75);
+    const row = !VERTICAL && ws.reduce((a, b) => a + b + SH, 0) + arrow * (items.length - 1) <= BOX.w;
+    const bodyH = row ? Math.max(...hs) : hs.reduce((a, b) => a + b, 0) + arrow * (items.length - 1);
+    const box = (i, x, y) => {
+      cue('pop', times[i] + 0.12, { pitch: NOTE(i), i });
+      const e = at(t, times[i], 0.45); if (e <= 0) return;
+      const col = PALETTE[i % PALETTE.length];
+      g.save(); g.translate(x + ws[i] / 2, y + hs[i] / 2); fromDepth(g, e, 0, 0, 2); g.rotate((i % 2 ? 1 : -1) * 0.015);
+      card(g, -ws[i] / 2, -hs[i] / 2, ws[i], hs[i], { fill: col, shadow: STYLE.line, sh: SH * 0.7, r: 0 });
+      drawText(g, labs[i], -ws[i] / 2 + px, -labs[i].h / 2, 1, { mode: 'none', color: onColor(col) }); g.restore();
+    };
+    const arr = (i, x1, y1, x2, y2) => {
+      cue('swish', times[i + 1] - 0.25, { dur: 0.28, gain: 0.55, pitch: 1.2 });
+      const e = EASE.out(at(t, times[i + 1] - 0.25, 0.3)); if (e <= 0) return;
+      g.save(); g.strokeStyle = STYLE.fg; g.lineWidth = LW * 1.4; g.lineCap = 'square'; g.lineJoin = 'miter';
+      const xe = lerp(x1, x2, e), ye = lerp(y1, y2, e); g.beginPath(); g.moveTo(x1, y1); g.lineTo(xe, ye); g.stroke();
+      const a = Math.atan2(y2 - y1, x2 - x1), hs2 = U * 0.026; g.beginPath();
+      g.moveTo(xe - Math.cos(a - 0.7) * hs2, ye - Math.sin(a - 0.7) * hs2); g.lineTo(xe, ye); g.lineTo(xe - Math.cos(a + 0.7) * hs2, ye - Math.sin(a + 0.7) * hs2); g.stroke(); g.restore();
+    };
+    stack([kickerPart(g, sc, t), headingPart(g, sc, t, { size: U * (VERTICAL ? 0.095 : 0.08), lines: 2 }), { h: bodyH, draw: (y0) => {
+      if (row) {
+        let x = BOX.x; const cy = y0 + bodyH / 2;
+        items.forEach((_, i) => { box(i, x, cy - hs[i] / 2); if (i < items.length - 1) arr(i, x + ws[i] + SH + arrow * 0.15, cy, x + ws[i] + SH + arrow * 0.85, cy); x += ws[i] + SH + arrow; });
+      } else {
+        let y = y0;
+        items.forEach((_, i) => { const x = BOX.x + (i % 2) * Math.min(U * 0.08, BOX.w - ws[i] - SH); box(i, x, y);
+          if (i < items.length - 1) { const ax = BOX.x + U * 0.06; arr(i, ax, y + hs[i] + arrow * 0.15, ax, y + hs[i] + arrow * 0.85); } y += hs[i] + arrow; });
+      }
+    } }], U * 0.04);
+  },
+
+  chips(g, sc, t) {             // россыпь стикеров-понятий (теги, части целого); число — маленькой плашкой
+    const items = ITEMS(sc).slice(0, 10); const times = items.map((_, i) => 0.4 + i * Math.min(0.28, (sc.duration * 0.5) / Math.max(1, items.length)));
+    const size = U * (VERTICAL ? 0.075 : 0.06), px = size * 0.4, ph = size * 1.35, gapX = size * 0.4, gapY = size * 0.55;
+    setFont(g, size, 700); const ws = items.map((it) => g.measureText(UP(it.label)).width + px * 2);
+    const lines = []; let cur = [], lw = 0;
+    ws.forEach((w, i) => { if (cur.length && lw + gapX + w + SH > BOX.w) { lines.push(cur); cur = []; lw = 0; } cur.push(i); lw += (cur.length > 1 ? gapX : 0) + w; });
+    if (cur.length) lines.push(cur);
+    const bodyH = lines.length * (ph + gapY) - gapY;
+    stack([kickerPart(g, sc, t), headingPart(g, sc, t, { size: U * (VERTICAL ? 0.095 : 0.08), lines: 2 }), { h: bodyH, draw: (y0) => {
+      lines.forEach((ln, li) => {
+        let x = BOX.x + (li % 2) * U * 0.03; const y = y0 + li * (ph + gapY);
+        ln.forEach((i) => {
+          cue('pop', times[i] + 0.1, { pitch: NOTE(i), i, pan: clamp((x + ws[i] / 2 - CX) / (BOX.w / 2), -1, 1) * 0.6 });
+          const e = at(t, times[i], 0.45), col = PALETTE[i % PALETTE.length];
+          if (e > 0) {
+            const rot = ((i * 37) % 7 - 3) * 0.012 + Math.sin(t * 1.5 + i) * 0.008;
+            g.save(); g.translate(x + ws[i] / 2, y + ph / 2); fromDepth(g, e, 0, 0, 1.8); g.rotate(rot);
+            card(g, -ws[i] / 2, -ph / 2, ws[i], ph, { fill: col, shadow: STYLE.line, sh: SH * 0.7, r: 0 });
+            setFont(g, size, 700); g.fillStyle = onColor(col); g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(UP(items[i].label), 0, size * 0.05);
+            if (!isNaN(parseNum(items[i].value))) {
+              setFont(g, size * 0.36, 700); const tv = String(items[i].value); const tw = g.measureText(tv).width + size * 0.3;
+              g.fillStyle = STYLE.line; g.fillRect(ws[i] / 2 - tw * 0.7, -ph / 2 - size * 0.32, tw, size * 0.5);
+              g.fillStyle = LIGHT ? '#fff' : STYLE.bg; g.fillText(tv, ws[i] / 2 - tw * 0.7 + tw / 2, -ph / 2 - size * 0.06);
+            }
+            g.restore();
+          }
+          x += ws[i] + gapX;
+        });
+      });
+    } }], U * 0.045);
+  },
+
+  quote(g, sc, t) {
+    const str = sc.text || sc.heading || ''; const L = fitText(g, str, U * (VERTICAL ? 0.07 : 0.062), BOX.w, 7, { weight: 600, family: STYLE.fontText });
+    stack([
+      { h: U * 0.2, draw: (y) => { cue('thud', 0.12, { pitch: 1.1 }); const e = at(t, 0, 0.6); g.save(); g.translate(AX + U * 0.1, y + U * 0.12); fromDepth(g, e, 0, U * 0.1, 1.6); g.rotate(-0.08);
+        setFont(g, U * 0.5, 700); g.textAlign = 'center'; g.textBaseline = 'middle';
+        if (DEPTH > 0) text3d(g, '“', 0, U * 0.1, U * 0.035, LIGHT || STYLE.line !== STYLE.fg ? STYLE.line : EXTR); else { g.fillStyle = STYLE.line; g.fillText('“', SH, U * 0.1 + SH); }
+        g.fillStyle = STYLE.accent; g.fillText('“', 0, U * 0.1); g.restore(); } },
+      { h: L.h, draw: (y) => { cue('soft', 0.2, { dur: 0.4 }); return drawText(g, L, AX, y, at(t, 0.2, Math.max(0.8, sc.duration * 0.45)), { hl: HL(sc) }); } },
+      sc.author ? { h: U * 0.06, draw: (y) => { cue('pop', 1.03, { pitch: 1.2 }); const e = EASE.back(at(t, 1.0, 0.5)); if (e > 0) sticker(g, '— ' + UP(sc.author), AX, y, U * 0.036, { scale: e, color: STYLE.accent3, rot: 0.02 }); } } : null,
+    ], U * 0.04);
+  },
+
+  image(g, sc, t, k) {          // картинка — карточка в кадре: толстая рамка, жёсткая тень, лёгкий наклон
+    const img = sc.image ? IMAGES[sc.image] : null;
+    const cardBox = (cw, ch, cx0) => ({ h: ch, draw: (y) => {
+      cue('swish', 0.03, { dur: 0.34, gain: 0.8 }); cue('thud', 0.26, { gain: 0.8, pitch: 1.05 });
+      const e = at(t, 0.05, 0.6); if (e <= 0) return;
+      const x = cx0 ?? BOX.x;
+      g.save(); g.translate(x + cw / 2, y + ch / 2); fromDepth(g, e, 0, 0, 1.1);
+      g.rotate(0.025 + (1 - EASE.out(e)) * 0.12 + Math.sin(t * 0.9) * 0.004);
+      g.translate(-cw / 2, -ch / 2);
+      if (DEPTH > 0) box3d(g, 0, 0, cw, ch, 0, SH * 1.8, STYLE.accent, STYLE.line);
+      else { g.fillStyle = STYLE.accent; g.fillRect(SH * 1.4, SH * 1.4, cw, ch); }
+      g.save(); g.beginPath(); g.rect(0, 0, cw, ch); g.clip();
+      if (img) {
+        const cam = sc.camera || 'push-in', ee = EASE.inOut(k); let zs = 1.08, dx = 0, dy = 0;
+        if (cam === 'push-in') zs = lerp(1.03, 1.16, ee); else if (cam === 'pull-out') zs = lerp(1.18, 1.03, ee);
+        else if (cam === 'pan-left') { zs = 1.14; dx = lerp(0.05, -0.05, ee); } else if (cam === 'pan-right') { zs = 1.14; dx = lerp(-0.05, 0.05, ee); }
+        else if (cam === 'tilt-up') { zs = 1.14; dy = lerp(0.05, -0.05, ee); } else zs = 1.04;
+        const cover = Math.max(cw / img.width, ch / img.height) * zs, iw = img.width * cover, ih = img.height * cover;
+        g.drawImage(img, (cw - iw) / 2 + dx * cw, (ch - ih) / 2 + dy * ch, iw, ih);
+      } else {
+        g.fillStyle = STYLE.accent2; g.fillRect(0, 0, cw, ch); if (sc.icon) emoji(g, sc.icon, cw / 2, ch / 2, Math.min(cw, ch) * 0.35);
+      }
+      g.restore();
+      g.strokeStyle = STYLE.line; g.lineWidth = LW * 1.5; g.strokeRect(0, 0, cw, ch);
+      g.restore();
+    } });
+    const ar = img ? img.height / img.width : (VERTICAL ? 1.25 : 0.8);
+    if (VERTICAL) {
+      const kick = kickerPart(g, sc, t), head = headingPart(g, sc, t, { size: U * 0.09, lines: 2, t0: 0.3 }), txt = textPart(g, sc, t, { lines: 2, t0: 0.8 });
+      const used = (kick?.h || 0) + (head?.h || 0) + (txt?.h || 0) + U * 0.14;
+      let cw = BOX.w - SH * 1.4, ch = cw * ar; const maxH = Math.max(BOX.h * 0.45, BOX.h - used); if (ch > maxH) { ch = maxH; cw = ch / ar; }
+      stack([kick, head, cardBox(cw, ch), txt], U * 0.035);
+    } else {
+      let ch = BOX.h * 0.9, cw = ch / ar; if (cw > BOX.w * 0.52) { cw = BOX.w * 0.52; ch = cw * ar; }
+      const left = { x: BOX.x, y: BOX.y, w: BOX.w - cw - U * 0.1, h: BOX.h };
+      stack([cardBox(cw, ch, BOX.x + BOX.w - cw - SH * 1.4)], 0);
+      stack([kickerPart(g, sc, t, left.x), headingPart(g, sc, t, { size: U * 0.09, lines: 4, w: left.w, t0: 0.3 }),
+             textPart(g, sc, t, { w: left.w, t0: 0.8 })], U * 0.035, left);
+    }
+  },
+
+  people(g, sc, t) {            // человечки и пузыри реплик: «кто что написал»
+    const lines = (sc.lines || []).filter((l) => l && l.say && l.who);
+    const names = sc.cast && sc.cast.length ? sc.cast : [...new Set(lines.map((l) => l.who))];
+    const cast = names.map(person), n = cast.length; if (!n) return LAYOUTS.statement(g, sc, t);
+    // тайминг реплик: когда диктор называет автора (или key), иначе равномерно
+    const times = []; let last = 0.15;
+    lines.forEach((l, i) => {
+      let tt = wordTime(sc, l.key || l.who, i ? last + 0.05 : -1);
+      tt = tt == null ? 0.4 + (sc.duration * 0.7) * i / Math.max(1, lines.length) : Math.max(0.2, tt - 0.15);
+      tt = Math.min(Math.max(tt, last + 0.35), Math.max(0.3, sc.duration - 0.9)); times.push(tt); last = tt;
+    });
+    const typeDur = lines.map((l) => clamp(l.say.length * 0.028, 0.35, 1.4));
+    // расстановка: до 5 — в ряд, больше — два ряда (задний меньше и выше: глубина)
+    const two = n > 5, front = two ? cast.slice(0, Math.ceil(n / 2)) : cast, back = two ? cast.slice(front.length) : [];
+    const gy = BOX.y + BOX.h * 0.97;
+    const s1 = Math.min(U * 0.36, (BOX.w / front.length) * (two ? 1.0 : 1.25)), s2 = s1 * 0.8, gy2 = gy - s1 * 0.95;
+    const POS = {};
+    // задний ряд — в промежутках переднего, чтобы головы не прятались друг за другом
+    back.forEach((p, i) => { POS[p.name] = { x: BOX.x + (BOX.w / (back.length + 1)) * (i + 1), gy: gy2, s: s2, row: 0, i: front.length + i }; });
+    front.forEach((p, i) => { POS[p.name] = { x: BOX.x + (BOX.w / front.length) * (i + 0.5), gy, s: s1, row: 1, i }; });
+    let act = -1; times.forEach((tt, i) => { if (t >= tt) act = i; });
+    const actWho = act >= 0 ? lines[act].who : null, actX = actWho && POS[actWho] ? POS[actWho].x : CX;
+    // звук: пузырь «чпок» + стук клавиш, пока печатается
+    lines.forEach((l, i) => { cue('pop', times[i], { pitch: NOTE(i), i, gain: 0.8, pan: clamp(((POS[l.who] || {}).x - CX) / (BOX.w / 2), -1, 1) * 0.5 || 0 });
+      cue('type', times[i] + 0.12, { dur: typeDur[i], n: l.say.replace(/\s+/g, '').length }); });
+    const labelSize = (p) => { const pp = POS[p.name]; setFont(g, U * 0.036, 700); const w = g.measureText(UP(p.label)).width;
+      return Math.min(U * 0.036 * pp.s / s1, U * 0.036 * ((BOX.w / (pp.row ? front.length : back.length)) * 0.8) / Math.max(1, w)); };
+    let headTop = gy;
+    const drawRow = (row) => row.forEach((p) => {
+      const pp = POS[p.name]; const t0 = 0.05 + pp.i * 0.07;
+      cue('pop', t0 + 0.1, { pitch: 0.7 + pp.i * 0.06, gain: 0.45 });
+      const e = at(t, t0, 0.5); if (e <= 0) return;
+      const mine = act >= 0 && actWho === p.name ? act : -1;
+      const l = mine >= 0 ? lines[mine] : null;
+      g.save(); fromDepth(g, e, pp.x, pp.gy - pp.s * 0.5, 1.4);
+      const res = stickman(g, pp.x, pp.gy, pp.s, p, {
+        t, active: !!l, mood: l ? (l.mood || 'talk') : (sc.mood || 'idle'), since: l ? times[mine] : 0, icon: l && l.icon,
+        speaking: !!l && t < times[mine] + 0.12 + typeDur[mine] + 0.25,
+        look: l ? 0 : clamp((actX - pp.x) / (BOX.w * 0.3), -1, 1),
+      });
+      const ls = labelSize(p), le = EASE.back(at(t, t0 + 0.2, 0.4));
+      const ly = two && !pp.row ? res.headTop - ls * 1.75 : pp.gy + pp.s * 0.05;   // заднему ряду — над головой
+      headTop = Math.min(headTop, res.headTop, ly);
+      if (le > 0) sticker(g, UP(p.label), pp.x, ly, ls,{ align: 'center', color: p.color, scale: le * (l ? 1.12 : 1), rot: ((hashStr(p.name) % 5) - 2) * 0.02 });
+      g.restore();
+    });
+    drawRow(back); drawRow(front);
+    if (!isFinite(headTop) || headTop >= gy) headTop = gy - s1;
+    const areaTop = BOX.y + (sc.kicker ? U * 0.09 : 0), areaBot = headTop - U * 0.075;   // headTop учитывает и задний ряд с подписями
+    // верх кадра: подпись-стикер и значок сцены; без реплик — крупный заголовок
+    const kick = kickerPart(g, sc, t); if (kick) kick.draw(BOX.y);
+    if (sc.icon) {
+      const e = at(t, 0.1, 0.5), sz = U * 0.12;
+      if (e > 0) { g.save(); g.translate(BOX.x + BOX.w - sz * 0.6, BOX.y + sz * 0.45 + Math.sin(t * 2) * sz * 0.04); fromDepth(g, e, 0, 0, 1.4); g.rotate(0.08);
+        card(g, -sz / 2, -sz / 2, sz, sz, { fill: STYLE.accent3, shadow: STYLE.line, sh: SH * 0.6 }); emoji(g, sc.icon, 0, 0, sz * 0.58); g.restore(); }
+    }
+    if (!lines.length) {
+      stack([headingPart(g, sc, t, { size: U * (VERTICAL ? 0.11 : 0.09), lines: 3, hl: HL(sc, true), t0: 0.25 }), textPart(g, sc, t, { t0: 0.8 })],
+            U * 0.035, { x: BOX.x, y: areaTop, w: BOX.w, h: areaBot - areaTop });
+      return;
+    }
+    // пузыри: новый снизу, у говорящего; старые уезжают вверх и гаснут
+    const bs = U * (VERTICAL ? 0.047 : 0.04), pad = bs * 0.62, nameS = bs * 0.62, maxBW = BOX.w * 0.92;
+    const B = lines.map((l) => {
+      const L = fitText(g, l.say, bs, maxBW - pad * 2, 3, { weight: 600, family: STYLE.fontText });
+      setFont(g, nameS, 700); const nw = g.measureText(UP(person(l.who).label)).width;
+      return { L, w: Math.max(L.w, nw + (l.icon ? bs * 1.2 : 0)) + pad * 2, h: nameS * 1.3 + L.h + pad * 1.6 };
+    });
+    let yb = areaBot; const gapB = U * 0.024, rad = U * 0.028;
+    g.save(); g.beginPath(); g.rect(0, areaTop - U * 0.01, W, H); g.clip();   // старые пузыри уходят под подпись сцены
+    for (let i = act; i >= 0; i--) {
+      const l = lines[i], p = person(l.who), b = B[i], pp = POS[l.who] || { x: CX };
+      const e = at(t, times[i], 0.35), ee = EASE.out(e), top = yb - b.h;
+      const alpha = clamp((top - areaTop) / (b.h * 0.5) + 0.6);
+      if (alpha > 0) {
+        const bx = clamp(pp.x - b.w / 2, BOX.x, BOX.x + BOX.w - b.w - SH), tx = clamp(pp.x, bx + rad * 2, bx + b.w - rad * 2);
+        g.save(); g.globalAlpha *= alpha;
+        const sc0 = EASE.back(e); g.translate(tx, yb); g.scale(sc0, sc0); g.translate(-tx, -yb);
+        card(g, bx, top, b.w, b.h, { shadow: p.color, sh: i === act ? SH : SH * 0.5, r: rad });
+        if (i === act) {                           // хвостик к говорящему
+          const tw = U * 0.026, tl = U * 0.05, hx = clamp(pp.x, tx - U * 0.08, tx + U * 0.08);
+          g.fillStyle = CARD; g.beginPath(); g.moveTo(tx - tw, yb - LW * 1.5); g.lineTo(hx, yb + tl); g.lineTo(tx + tw, yb - LW * 1.5); g.closePath(); g.fill();
+          g.strokeStyle = STYLE.line; g.lineWidth = LW; g.beginPath(); g.moveTo(tx - tw, yb - LW * 0.5); g.lineTo(hx, yb + tl); g.lineTo(tx + tw, yb - LW * 0.5); g.stroke();
+        }
+        setFont(g, nameS, 700); g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillStyle = p.color;
+        g.fillText(UP(p.label), bx + pad, top + pad * 0.8 + nameS * 0.85);
+        drawText(g, b.L, bx + pad, top + pad * 0.8 + nameS * 1.3, at(t, times[i] + 0.12, typeDur[i]), { mode: 'type' });
+        if (l.icon) { const ie = EASE.back(at(t, times[i] + 0.15, 0.4)); if (ie > 0) { g.save(); g.translate(bx + b.w - bs * 0.55, top + bs * 0.15); g.rotate(0.12); g.scale(ie, ie); emoji(g, l.icon, 0, 0, bs * 1.25); g.restore(); } }
+        g.restore();
+      }
+      yb -= (b.h + gapB) * ee;
+      if (yb < areaTop - U * 0.3) break;
+    }
+    g.restore();
+  },
+};
+
+// Своя сцена от LLM: sc.code — тело функции (g, t, k, S, H) → рисует содержимое сцены.
+// Ошибки не роняют фильм: сцена откатывается на макет.
+const CUSTOM = {};
+function customDraw(sc) {
+  if (!sc.code) return null;
+  if (!(sc.id in CUSTOM)) {
+    try { CUSTOM[sc.id] = new Function('g', 't', 'k', 'S', 'H', sc.code); }
+    catch (e) { console.warn('scene code compile error', sc.id, e.message); CUSTOM[sc.id] = null; }
+  }
+  return CUSTOM[sc.id];
+}
+const HELPERS = { W, H, U, BOX, CX, CY, VERTICAL, LIGHT, STYLE, PALETTE, CARD, LW, SH, EASE, clamp, lerp, at, rng, hexA, mix, onColor,
+                  layText, fitText, drawText, setFont, wrap, card, sticker, rr, emoji, stack, ITEMS, UP,
+                  box3d, text3d, fromDepth, swing, cue, NOTE, DEPTH, person, stickman };
+
+// ── Фон: общий для всего фильма и непрерывный во времени ────────────────────
+const PARTICLES = (() => {
+  const r = rng(SEED * 31 + 5);
+  return Array.from({ length: VERTICAL ? 22 : 18 }, () => ({
+    x: r(), y: r(), z: 0.4 + r() * 0.6, rot: r() * 6.28, rs: (r() - 0.5) * 0.6, sp: 0.01 + r() * 0.02, ph: r() * 6.28,
+    type: Math.floor(r() * 4), col: Math.floor(r() * 3),
+  }));
+})();
+let _bg = null;
+function bgLayer() {                     // градиент + диагональная штриховка — один раз, дальше копия
+  if (_bg) return _bg;
+  const c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d');
+  const grd = g.createLinearGradient(0, 0, W * 0.3, H); grd.addColorStop(0, STYLE.bg2); grd.addColorStop(0.55, STYLE.bg); grd.addColorStop(1, STYLE.bg);
+  g.fillStyle = grd; g.fillRect(0, 0, W, H);
+  g.strokeStyle = hexA(STYLE.fg, LIGHT ? 0.045 : 0.035); g.lineWidth = Math.max(1, U * 0.0015);
+  const step = U / 22;
+  for (let x = -H; x < W; x += step) { g.beginPath(); g.moveTo(x, H); g.lineTo(x + H, 0); g.stroke(); }
+  return (_bg = c);
+}
+function background(g, tf) {
+  g.drawImage(bgLayer(), 0, 0);
+  const r = rng(SEED * 1000), cam = sway(tf), par = DEPTH > 0 ? 1 : 0;   // параллакс: дальние слои едут медленнее
+  for (let i = 0; i < 2; i++) {          // два медленных цветных свечения
+    const bx = r() * W, by = r() * H, rad = U * (0.6 + r() * 0.4), sp = 0.025 + r() * 0.03, ph = r() * 6.28;
+    const x = bx + Math.sin(tf * sp * 6.28 + ph) * U * 0.2 + cam.x * 0.12 * par, y = by + Math.cos(tf * sp * 5.1 + ph) * U * 0.18 + cam.y * 0.12 * par;
+    const grd = g.createRadialGradient(x, y, 0, x, y, rad);
+    grd.addColorStop(0, hexA(PALETTE[i], LIGHT ? 0.1 : 0.13)); grd.addColorStop(1, hexA(PALETTE[i], 0));
+    g.fillStyle = grd; g.fillRect(0, 0, W, H);
+  }
+  if (!STYLE.particles) return;
+  for (const p of PARTICLES) {           // плюсы, кольца, квадраты, точки — плывут вверх с параллаксом
+    const m = U * 0.08, span = H + 2 * m, s = U * 0.03 * p.z;
+    const y = ((p.y * span - tf * U * p.sp * p.z * 3) % span + span) % span - m;
+    const x = p.x * W + Math.sin(tf * 0.4 + p.ph) * U * 0.03 + cam.x * p.z * 0.55 * par;
+    g.save(); g.translate(x, y + cam.y * p.z * 0.55 * par); g.rotate(p.rot + tf * p.rs); g.globalAlpha = 0.55 * p.z;
+    g.strokeStyle = g.fillStyle = PALETTE[p.col]; g.lineWidth = Math.max(2, s * 0.22); g.lineCap = 'square';
+    if (p.type === 0) { g.beginPath(); g.moveTo(-s / 2, 0); g.lineTo(s / 2, 0); g.moveTo(0, -s / 2); g.lineTo(0, s / 2); g.stroke(); }
+    else if (p.type === 1) { g.beginPath(); g.arc(0, 0, s * 0.4, 0, 7); g.stroke(); }
+    else if (p.type === 2) { g.strokeRect(-s * 0.35, -s * 0.35, s * 0.7, s * 0.7); }
+    else { g.beginPath(); g.arc(0, 0, s * 0.16, 0, 7); g.fill(); }
+    g.restore();
+  }
+}
+// Ближний слой: несколько крупных контурных фигур у краёв кадра «перед» содержимым — камера двигает их сильнее
+// всего (параллакс), они плывут быстрее фоновых и подчёркивают глубину.
+const NEAR = (() => {
+  const r = rng(SEED * 57 + 3);
+  return Array.from({ length: 4 }, (_, i) => ({ x: i % 2 ? 0.9 + r() * 0.08 : 0.02 + r() * 0.08, y: r(), rot: r() * 6.28, rs: (r() - 0.5) * 0.5,
+    sp: 0.05 + r() * 0.03, type: i % 3, col: Math.floor(r() * 3) }));
+})();
+function foreground(g, tf) {
+  if (!STYLE.particles || DEPTH <= 0) return;
+  const cam = sway(tf);
+  for (const p of NEAR) {
+    const m = U * 0.2, span = H + 2 * m, s = U * 0.085;
+    const y = ((p.y * span - tf * U * p.sp) % span + span) % span - m + cam.y * 1.8;
+    const x = p.x * W + cam.x * 1.8;
+    g.save(); g.translate(x, y); g.rotate(p.rot + tf * p.rs); g.globalAlpha = 0.22;
+    g.strokeStyle = PALETTE[p.col]; g.lineWidth = s * 0.16; g.lineCap = 'square';
+    if (p.type === 0) { g.beginPath(); g.moveTo(-s / 2, 0); g.lineTo(s / 2, 0); g.moveTo(0, -s / 2); g.lineTo(0, s / 2); g.stroke(); }
+    else if (p.type === 1) { g.beginPath(); g.arc(0, 0, s * 0.4, 0, 7); g.stroke(); }
+    else g.strokeRect(-s * 0.35, -s * 0.35, s * 0.7, s * 0.7);
+    g.restore();
+  }
+}
+// «Слово-призрак»: ключевое слово сцены огромными контурными буквами, медленно едет — часть содержимого сцены.
+function ghost(g, sc, t) {
+  if (!STYLE.ghost) return;
+  const word = String(sc.highlight || (sc.heading || '').split(/\s+/).filter((w) => w.length > 3).pop() || '').split(/\s+/)[0];
+  if (!word) return;
+  const size = U * (VERTICAL ? 0.5 : 0.45);
+  g.save(); g.translate(W * 0.5 + lerp(U * 0.25, -U * 0.25, t / sc.duration), CY + U * 0.05); g.rotate(-0.12);
+  setFont(g, size, 700); g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.globalAlpha = EASE.out(at(t, 0, 0.6)); g.strokeStyle = hexA(STYLE.fg, LIGHT ? 0.09 : 0.08); g.lineWidth = Math.max(2, U * 0.004);
+  g.strokeText(UP(word), 0, 0); g.restore();
+}
+
+// ── Субтитры ────────────────────────────────────────────────────────────────
+// Слова с таймингом: sc.words = [{w, s, e}] (секунды внутри сцены). Если нет — делим озвучку пропорционально.
+function sceneWords(sc) {
+  if (sc._words) return sc._words;
+  if (Array.isArray(sc.words) && sc.words.length) return (sc._words = sc.words);
+  const text = sc.narration || ''; const words = text.split(/\s+/).filter(Boolean);
+  const t0 = sc.vo_offset ?? 0.3, len = sc.vo_duration ?? Math.max(0.5, sc.duration - 0.6);
+  const total = words.reduce((n, w) => n + w.length + 1, 0) || 1; let pos = 0;
+  return (sc._words = words.map((w) => { const s = t0 + (pos / total) * len; pos += w.length + 1; return { w, s, e: t0 + (pos / total) * len }; }));
+}
+// Порции субтитров: для 9:16 — 2–3 слова крупно, для 16:9 — до 6 слов; разрыв на конце фразы.
+const CAP_WORDS = VERTICAL ? 3 : 6, CAP_CHARS = VERTICAL ? 18 : 40;
+function captionChunks(sc) {
+  if (sc._chunks) return sc._chunks;
+  const words = sceneWords(sc); const out = []; let from = 0, chars = 0;
+  words.forEach((w, i) => {
+    const n = i - from + 1; chars += w.w.length + 1;
+    const end = /[.!?…]$/.test(w.w), comma = /[,;:]$/.test(w.w), next = words[i + 1];
+    const full = n >= CAP_WORDS || (next && chars + next.w.length > CAP_CHARS);
+    if (end || full || (comma && n >= 2) || i === words.length - 1) { out.push({ from, to: i + 1, words: words.slice(from, i + 1) }); from = i + 1; chars = 0; }
+  });
+  return (sc._chunks = out);
+}
+function drawCaptions(g, sc, t) {
+  if (!STYLE.captions) return;
+  const words = sceneWords(sc); if (!words.length) return;
+  if (t < words[0].s - 0.1 || t > words[words.length - 1].e + 0.35) return;
+  let cur = words.findIndex((w) => t < w.e); if (cur < 0) cur = words.length - 1;
+  const chunk = captionChunks(sc).find((c) => cur >= c.from && cur < c.to); if (!chunk) return;
+  const size = U * (VERTICAL ? 0.082 : 0.058);
+  const L = fitText(g, UP(chunk.words.map((w) => w.w.replace(/[.,;:…]+$/u, '') || w.w).join(' ')), size, BOX.w, 2, { weight: 700 });
+  const pop = EASE.back(at(t, chunk.words[0].s - 0.06, 0.14));
+  g.save(); g.translate(W / 2, CAP_Y); g.scale(0.8 + 0.2 * pop, 0.8 + 0.2 * pop); g.rotate(-0.015); g.translate(-W / 2, -CAP_Y);
+  setFont(g, L.size, L.weight, L.family); g.textBaseline = 'alphabetic'; g.textAlign = 'left'; g.lineJoin = 'round';
+  let wi = 0; const y0 = CAP_Y - L.h / 2;
+  const stroke = LIGHT ? '#ffffff' : '#000000';
+  const gap = L.space + L.size * 0.22;          // узкий шрифт + обводка + увеличение активного слова съедают пробел
+  L.rows.forEach((row, ri) => {
+    const rw = row.ws.reduce((a, wd) => a + wd.width, 0) + gap * (row.ws.length - 1);
+    let x = W / 2 - rw / 2; const base = y0 + ri * L.lh + L.size * 0.86;
+    for (const wd of row.ws) {
+      const w = chunk.words[wi]; const active = w && t >= w.s - 0.03 && (wi === chunk.words.length - 1 ? true : t < chunk.words[wi + 1].s - 0.03);
+      g.save(); g.translate(x + wd.width / 2, base - L.size * 0.35); if (active) g.scale(1.1, 1.1); g.translate(-(x + wd.width / 2), -(base - L.size * 0.35));
+      g.lineWidth = L.size * 0.2; g.strokeStyle = stroke; g.strokeText(wd.w, x, base);
+      g.fillStyle = active ? STYLE.accent : (LIGHT ? STYLE.fg : '#ffffff'); g.fillText(wd.w, x, base);
+      g.restore();
+      x += wd.width + gap; wi++;
+    }
+  });
+  g.restore();
+}
+
+// ── Полоса прогресса сцен (как в сторис) и зерно ────────────────────────────
+function rail(g, tf) {
+  if (!STYLE.rail || SCENES.length < 2) return;
+  const y = VERTICAL ? H * 0.045 : U * 0.045, x0 = BOX.x, w = BOX.w, gap = U * 0.01, h = Math.max(4, U * 0.007);
+  const sw = (w - gap * (SCENES.length - 1)) / SCENES.length;
+  SCENES.forEach((sc, i) => {
+    const x = x0 + i * (sw + gap); const k = clamp((tf - sc.start) / sc.duration);
+    g.fillStyle = hexA(STYLE.fg, 0.2); g.fillRect(x, y, sw, h);
+    if (k > 0) { g.fillStyle = k >= 1 ? STYLE.fg : STYLE.accent; g.fillRect(x, y, sw * k, h); }
+  });
+}
+let _grain = null;
+function grainTile() {
+  if (_grain) return _grain;
+  const c = document.createElement('canvas'); c.width = c.height = 256; const gg = c.getContext('2d');
+  const d = gg.createImageData(256, 256); const r = rng(SEED + 99);
+  for (let i = 0; i < d.data.length; i += 4) { const v = r() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 255; }
+  gg.putImageData(d, 0, 0); return (_grain = c);
+}
+function finish(g, frame) {
+  if (STYLE.grain > 0) {                    // зерно: детерминировано по кадру, тайл 256px
+    const r = rng(SEED + frame * 31); const tile = grainTile(); const ox = Math.floor(r() * 256), oy = Math.floor(r() * 256);
+    g.save(); g.globalAlpha = STYLE.grain; g.globalCompositeOperation = 'overlay';
+    for (let y = -oy; y < H; y += 256) for (let x = -ox; x < W; x += 256) g.drawImage(tile, x, y);
+    g.restore();
+  }
+}
+
+// ── Сборка кадра ────────────────────────────────────────────────────────────
+const bufA = document.createElement('canvas'); bufA.width = W; bufA.height = H;
+const bufB = document.createElement('canvas'); bufB.width = W; bufB.height = H;
+
+function drawContent(g, sc, tf) {             // содержимое сцены с «камерой»: лёгкий наезд/панорама и дыхание
+  const t = clamp(tf - sc.start, 0, sc.duration), k = t / sc.duration, e = EASE.inOut(k);
+  let s = 1, dx = 0, dy = 0;
+  switch (sc.layout === 'image' ? 'static' : sc.camera) {
+    case 'push-in': s = lerp(1, 1.05, e); break;
+    case 'pull-out': s = lerp(1.06, 1, e); break;
+    case 'pan-left': dx = lerp(U * 0.03, -U * 0.03, e); break;
+    case 'pan-right': dx = lerp(-U * 0.03, U * 0.03, e); break;
+    case 'tilt-up': dy = lerp(U * 0.03, -U * 0.03, e); break;
+  }
+  const sw = sway(tf); dx += sw.x; dy += sw.y;
+  // параллакс: слово-призрак — дальний слой, камера двигает его втрое слабее, чем содержимое
+  const P = DEPTH > 0 ? 0.3 : 1;
+  g.save(); g.translate(CX + dx * P, CY + dy * P); g.scale(1 + (s - 1) * P, 1 + (s - 1) * P); g.translate(-CX, -CY);
+  ghost(g, sc, t); g.restore();
+  g.save(); g.translate(CX + dx, CY + dy); g.scale(s, s); g.translate(-CX, -CY);
+  const fn = customDraw(sc); let drawn = false;
+  if (fn) { cue('thud', 0.15, { gain: 0.8 }); try { g.save(); fn(g, t, k, sc, HELPERS); g.restore(); drawn = true; } catch (err) { g.restore(); console.warn('scene code error', sc.id, err.message); } }
+  if (!drawn) (LAYOUTS[sc.layout] || LAYOUTS.statement)(g, sc, t, k);
+  g.restore();
+}
+
+// Фирменный переход: цветная панель с косым краем проезжает через кадр, под ней меняется сцена.
+function panel(g, k, col) {
+  const slant = U * 0.25; const x = lerp(-W - slant, W + slant, k);
+  g.save(); g.fillStyle = col; g.beginPath(); g.moveTo(x, 0); g.lineTo(x + W + slant, 0); g.lineTo(x + W, H); g.lineTo(x - slant, H); g.closePath(); g.fill();
+  g.fillStyle = STYLE.line; g.beginPath(); g.moveTo(x + W + slant, 0); g.lineTo(x + W + slant + U * 0.03, 0); g.lineTo(x + W + U * 0.03, H); g.lineTo(x + W, H); g.closePath(); g.fill();
+  g.restore();
+}
+
+function renderFrame(i) {
+  const tf = Math.min(i / FPS, DURATION - 1e-6);
+  let si = SCENES.findIndex((s) => tf < s.end); if (si < 0) si = SCENES.length - 1;
+  const sc = SCENES[si]; const into = tf - sc.start; const prev = SCENES[si - 1];
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  setCamera(tf);
+  background(ctx, tf);
+  if (prev && sc.transition !== 'cut' && into < TRANS) {
+    const k = into / TRANS, ke = EASE.inOut(k);
+    if (sc.transition === 'panel') {
+      if (ke < 0.5) drawContent(ctx, prev, prev.end - 1e-3); else drawContent(ctx, sc, tf);
+      panel(ctx, ke, PALETTE[si % PALETTE.length]);
+    } else {
+      const ga = bufA.getContext('2d'), gb = bufB.getContext('2d');
+      ga.setTransform(1, 0, 0, 1, 0, 0); gb.setTransform(1, 0, 0, 1, 0, 0); ga.clearRect(0, 0, W, H); gb.clearRect(0, 0, W, H);
+      drawContent(ga, prev, prev.end - 1e-3); drawContent(gb, sc, tf);
+      const put = (buf, a, s = 1, dx = 0, dy = 0) => { ctx.save(); ctx.globalAlpha = clamp(a); ctx.translate(W / 2 + dx, H / 2 + dy); ctx.scale(s, s); ctx.drawImage(buf, -W / 2, -H / 2); ctx.restore(); };
+      if (sc.transition === 'slide') { const d = VERTICAL ? H * 0.5 : W * 0.5;
+        if (VERTICAL) { put(bufA, 1 - ke, 1, 0, -d * ke); put(bufB, ke, 1, 0, d * (1 - ke)); } else { put(bufA, 1 - ke, 1, -d * ke, 0); put(bufB, ke, 1, d * (1 - ke), 0); } }
+      else if (sc.transition === 'zoom') { put(bufA, 1 - ke, lerp(1, 1.5, ke)); put(bufB, ke, lerp(0.7, 1, ke)); }
+      else { put(bufA, 1 - ke); put(bufB, ke); }
+    }
+  } else {
+    drawContent(ctx, sc, tf);
+  }
+  foreground(ctx, tf);
+  drawCaptions(ctx, sc, into);
+  rail(ctx, tf);
+  finish(ctx, i);
+}
+
+function captureFrame(i, type = 'image/jpeg', quality = 0.92) { renderFrame(i); return canvas.toDataURL(type, quality); }
+
+// Звуковые события всего фильма: [{kind, t (с от начала), dur?, pitch?, gain?, pan?, pan2?, n?, i?, scene}].
+// Каждая сцена один раз рисуется в последний момент (там отрабатывают все её элементы) в служебный буфер,
+// а cue() внутри макетов записывает, когда что появилось. Плюс звук перехода на стыке сцен.
+function soundCues() {
+  CUES = []; const g = bufA.getContext('2d');
+  for (const sc of SCENES) {
+    CUE_SC = sc;
+    if (sc.index > 0) {
+      if (sc.transition === 'cut') cue('swish', -0.04, { dur: 0.22, gain: 0.6 });
+      else if (sc.transition === 'panel') cue('whoosh', -0.06, { dur: TRANS + 0.25, pan: -0.8, pan2: 0.8 });
+      else cue('whoosh', -0.06, { dur: TRANS + 0.2, pitch: sc.transition === 'zoom' ? 0.8 : 1, pan: 0, pan2: 0 });
+    }
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W, H); setCamera(sc.end);
+    try { g.save(); drawContent(g, sc, sc.end - 1e-3); } catch (e) { console.warn('sound cues', sc.id, e.message); } finally { g.restore(); }
+  }
+  const out = CUES; CUES = null; CUE_SC = null;
+  const seen = new Set();
+  return out.filter((c) => { const key = `${c.kind}@${c.t}#${c.i ?? ''}`; if (seen.has(key)) return false; seen.add(key); return true; })
+    .sort((a, b) => a.t - b.t);
+}
+
+window.renderFrame = renderFrame;
+window.captureFrame = captureFrame;
+window.soundCues = soundCues;
+window.READY = (async () => {
+  const srcs = [...new Set(SCENES.map((s) => s.image).filter(Boolean))];
+  const imgs = await Promise.all(srcs.map(loadImage)); srcs.forEach((s, i) => { if (imgs[i]) IMAGES[s] = imgs[i]; });
+  if (document.fonts) { await document.fonts.ready; }
+  renderFrame(0);
+  return { frames: FRAMES, fps: FPS, width: W, height: H, duration: DURATION };
+})();
+
+// Превью: открыли файл в браузере без рендерера — играем в реальном времени.
+if (!new URLSearchParams(location.search).has('capture')) {
+  window.READY.then(() => { const t0 = performance.now();
+    const loop = () => { const i = Math.floor(((performance.now() - t0) / 1000) * FPS) % FRAMES; renderFrame(i); requestAnimationFrame(loop); };
+    loop(); });
+}
+</script>
+</body>
+</html>

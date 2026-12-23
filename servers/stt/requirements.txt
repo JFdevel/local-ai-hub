@@ -1,0 +1,6 @@
+# cuBLAS 12 / cuDNN 9 для CTranslate2 берутся из torch в servers/tts/.venv (см. server.py), отдельно не ставим.
+# Без TTS-окружения можно добавить: nvidia-cublas-cu12 nvidia-cudnn-cu12
+faster-whisper
+fastapi
+uvicorn
+python-multipart

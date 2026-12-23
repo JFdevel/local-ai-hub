@@ -1,0 +1,17 @@
+# voxcpm==2.0.3 ставится отдельно с --no-deps (см. setup.ps1 -Vox); здесь — то, что нужно для синтеза
+transformers
+einops
+inflect
+addict
+huggingface-hub
+pydantic
+tqdm
+simplejson
+sortedcontainers
+soundfile
+librosa
+safetensors
+argbind
+numpy
+fastapi
+uvicorn

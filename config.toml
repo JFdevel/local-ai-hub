@@ -1,0 +1,77 @@
+# AI Hub — настройки. Все сервисы локальные; каждый — отдельный процесс со своим HTTP API.
+# Видеокарта RTX 5070 12 ГБ: тяжёлые модели грузятся по очереди (hub/gpu.py выгружает лишние).
+
+language = "ru"                 # язык озвучки и текста по умолчанию
+
+[llm]                           # Ollama: https://ollama.com  (API: http://127.0.0.1:11434)
+url = "http://127.0.0.1:11434"
+model = "qwen3.5:9b"            # основная: агенты, сценарии, tool calling (~6–7 ГБ)
+script_model = "qwen3.5:9b"    # сценарии: целиком в VRAM, ~90 ток/с. Сильнее и медленнее: "qwen3.8:27b" (~4 ток/с)
+script_ctx = 12288              # размышление + план + JSON
+coder_model = "qwen3.5:9b"      # для генерации кода сцен; можно поставить более сильную кодерскую модель
+temperature = 0.7
+think_script = true
+think_budget = 2500               # сколько токенов модель «думает» над планом (у 9B ~30 с), дальше заметки идут в план
+                                # ↑ «размышление» на шаге плана: проверка фактов, связнее, но дольше
+fact_check = true            # второй проход: «научный редактор» проверяет факты и числа (+~1 мин)
+split_tasks = true              # сценарий мелкими задачами: план → сцены → экран каждой сцены отдельно → промпты картинок
+num_ctx = 16384
+
+[llm.roles]                     # какая модель делает какую работу (пусто — model). Удобнее менять в админке.
+plan = ""                       # размышление и план — сильная модель
+outline = ""                    # сцены и реплики диктора (JSON)
+screen = ""                     # экран сцены, по одной — можно маленькую и быструю
+image_prompt = ""               # промпты картинок — можно маленькую
+fact_check = ""                 # проверка фактов — сильная модель
+vision = ""                     # зрение: сверка картинок со сценой (пусто — qwen3.5:9b-vision)
+chat = ""
+coder = ""
+
+[admin]                         # админ-панель: python -m hub admin
+host = "127.0.0.1"
+port = 8090
+
+[image]                         # ComfyUI: http://127.0.0.1:8188
+url = "http://127.0.0.1:8188"
+workflow = "workflows/z_image_turbo.json"   # API-workflow с плейсхолдерами {{prompt}} {{seed}} {{width}} {{height}}
+width = 1344
+height = 768
+style_suffix = "single cinematic shot, photorealistic, cinematic lighting, high detail, no text, no watermark, not a collage, no split screen, no grid"
+check = true                    # зрение смотрит каждую картинку и сверяет со сценой; не про то — перерисовка
+check_retries = 2
+check_min = 6                   # оценка зрения 0–10: ниже — перерисовать с исправленным промптом
+
+[tts]                           # servers/tts (Qwen3-TTS, Silero): :8020 ; servers/voxcpm (VoxCPM2): :8022 ; запасной — голос Windows
+engine = "auto"                 # auto | server | sapi
+url = "http://127.0.0.1:8020"
+vox_url = "http://127.0.0.1:8022"
+voice = "vox:narrator"          # vox:<имя> — VoxCPM2: интонация по смыслу + манера сцены (delivery), образец voices/<имя>.wav
+                                #   (narrator создаётся по описанию при первом запуске). silero:baya — Silero.
+                                #   Serena / Ryan — встроенные Qwen3-TTS; <имя> — клон Qwen3-TTS из voices/.
+vox_continuation = false        # VoxCPM2 продолжает образец: тембр точнее, но манера сцен слабее
+sapi_voice = "Microsoft Irina Desktop"
+one_take = true                 # весь текст фильма одним дублем, потом нарезка по сценам (Whisper): ровная интонация
+temperature = 0.6               # 0.9 у модели по умолчанию: живее, но интонация «прыгает»; 0.5–0.7 — ровный диктор
+top_p = 0.85
+seed = 1234
+instruct = "Calm, confident narrator of a popular science video. Steady medium pace, even intonation, warm voice, not theatrical."   # только для встроенных спикеров
+
+[sound]
+voice_clean = "auto"            # auto | bright (де-эссер и срез шипения: Silero/Qwen) | clean (шумодав: VoxCPM2) | "" — выкл
+sfx = true                      # звуковые эффекты под каждое появление на экране: вжух переходов, чпок пунктов,
+                                #   тики счётчиков, удар заголовка (синтез hub/video/sfx.py, без сэмплов и лицензий)
+sfx_level = -4.0                # громкость эффектов, дБ от громкости речи: −4 — под голосом, 0 — вровень, −10 — едва
+
+[stt]                           # servers/stt (faster-whisper): http://127.0.0.1:8021
+url = "http://127.0.0.1:8021"
+model = "large-v3-turbo"
+
+[video]
+width = 1080                    # 9:16 — Shorts/Reels/TikTok; для 16:9 — флаг --horizontal (или 1920×1080 здесь)
+height = 1920
+fps = 30
+workers = 3                     # вкладок Chrome, рендерящих параллельно
+music = ""                      # путь к фоновой музыке по умолчанию (пусто — без музыки)
+projects_dir = "projects"
+vo_lead = 0.2                   # пауза перед репликой сцены, с
+vo_tail = 0.45                  # пауза после реплики, с

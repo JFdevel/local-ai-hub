@@ -1,0 +1,55 @@
+{
+  "title": "Почему небо голубое",
+  "logline": "Короткий explainer о рассеянии света",
+  "style": { "bg": "#0b1020", "fg": "#f1f4ff", "accent": "#5ab0ff", "accent2": "#ffb454", "mood": "calm scientific night" },
+  "scenes": [
+    {
+      "layout": "title",
+      "heading": "Почему небо голубое?",
+      "text": "и почему закат красный",
+      "narration": "Солнце светит белым светом. Так почему же небо над нами голубое?",
+      "camera": "push-in", "transition": "cut",
+      "image_prompt": "clear blue sky over calm sea at noon, wide shot, soft haze"
+    },
+    {
+      "layout": "bullets",
+      "heading": "Белый свет — это смесь",
+      "items": ["Красный: длинные волны", "Зелёный: средние", "Синий: короткие волны"],
+      "narration": "Белый свет состоит из всех цветов радуги. У красного длинные волны, у синего короткие.",
+      "camera": "static", "transition": "fade",
+      "image_prompt": "glass prism splitting white light into a rainbow spectrum, dark studio"
+    },
+    {
+      "layout": "statement",
+      "heading": "Воздух рассеивает синий сильнее",
+      "text": "Рассеяние Рэлея",
+      "narration": "Молекулы воздуха рассеивают короткие волны гораздо сильнее длинных. Синий свет летит во все стороны.",
+      "camera": "push-in", "transition": "wipe",
+      "image_prompt": "abstract visualization of light scattering off air molecules, blue glow"
+    },
+    {
+      "layout": "stat",
+      "value": 5.5, "suffix": "×",
+      "heading": "во столько раз синий рассеивается сильнее красного",
+      "narration": "Синий рассеивается примерно в пять с половиной раз сильнее красного.",
+      "camera": "static", "transition": "zoom",
+      "image_prompt": "deep blue gradient sky, minimal"
+    },
+    {
+      "layout": "quote",
+      "text": "Небо голубое, потому что мы видим свет, который воздух разбросал по всему небу.",
+      "author": "физика атмосферы",
+      "narration": "Поэтому, куда бы мы ни посмотрели, к нам приходит рассеянный синий свет.",
+      "camera": "pan-left", "transition": "fade",
+      "image_prompt": "person looking up at the blue sky from a field"
+    },
+    {
+      "layout": "statement",
+      "heading": "А на закате путь длиннее",
+      "text": "синий теряется по дороге, остаются красный и оранжевый",
+      "narration": "А на закате свет идёт сквозь атмосферу дольше. Синий рассеивается по пути, и до нас доходят красный и оранжевый.",
+      "camera": "pull-out", "transition": "fade",
+      "image_prompt": "dramatic orange red sunset over mountains, long shadows"
+    }
+  ]
+}

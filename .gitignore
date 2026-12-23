@@ -1,0 +1,15 @@
+.venv/
+servers/*/.venv/
+__pycache__/
+tools/
+projects/
+studio/
+config.local.toml
+voices/*.wav
+voices/*.txt
+*.part
+logs/
+review/
+*.docx
+*.pptx
+.env

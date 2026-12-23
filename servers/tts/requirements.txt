@@ -1,0 +1,7 @@
+# torch ставится сборкой под CUDA 12.8 (Blackwell) через `uv pip install --torch-backend cu128` в setup.ps1
+torch
+qwen-tts
+soundfile
+numpy
+fastapi
+uvicorn
